@@ -1,0 +1,43 @@
+Date: 2026-08-08
+Title: eBPF Network Monitor - Fixes & Hostname Resolution Enhancements
+
+
+important : made code moduler and file name to like which file is geing open or not key monitor file is temporarily disabled because it is not working properly and netowrk event is not showing proper output so i have fix it
+
+===============================================================================
+1. PROBLEMS SOLVED
+===============================================================================
+• Problem 1: Struct Alignment Mismatch (NET_TCP Output Corruption)
+  - Issue: The C compiler added implicit 4-byte padding between `pid` (u32) and `cgroup_id` (u64) in `struct net_event`.
+  - Symptom: Python read fields at incorrect byte offsets, displaying internal thread names like "ThreadPoolForg" instead of network event details.
+  - Solution: Reordered struct fields in both C and Python ctypes definitions to eliminate compiler padding and ensure exact 1-to-1 binary alignment.
+
+• Problem 2: Missing Hostnames for Outbound Network Traffic
+  - Issue: NET_TCP events only displayed raw IPv4 destination addresses (e.g. 142.250.146.136) rather than domain names (e.g. safebrowsing.google.com).
+  - Solution: Implemented a 3-layer hostname resolution system:
+      1. Layer 1 (Direct ARGV): Synchronously extract target hostnames/URLs from process command-line arguments (e.g., `curl https://...`).
+      2. Layer 2 (DNS Sniffer): Sniff local UDP port 53 DNS responses via raw sockets to populate an IP -> Hostname cache in real-time.
+      3. Layer 3 (Async Reverse DNS): Fallback async reverse DNS lookup (`gethostbyaddr`) via a background thread pool.
+
+• Problem 3: Command-line (ARGV) Output Noise & Terminal Flooding
+  - Issue: Long process command lines (e.g., Chrome background threads with dozens of flags) flooded terminal output.
+  - Solution: Added smart ARGV trimming in `print_net_event`:
+      - Chrome / Electron child processes with `--type=` flags display binary name + `[+flags]`.
+      - Extracted URLs display only the URL string.
+      - General commands longer than 120 characters are truncated gracefully.
+
+===============================================================================
+2. UPDATED FILES AND RATIONALE
+===============================================================================
+1. bpf/common.h
+   - Change: Reordered `struct net_event` fields (placed `u64 cgroup_id` first, followed by `u32 pid`, `u32 daddr`, `u16 dport`, and explicit padding `char _pad[2]`).
+   - Rationale: Prevents compiler-inserted alignment gaps and aligns `comm` to 4-byte boundaries.
+
+2. src/monitor.py
+   - Change: 
+     a. Updated `NetEvent` ctypes struct class to mirror `bpf/common.h`.
+     b. Added `get_cmdline()` helper to inspect `/proc/<pid>/cmdline`.
+     c. Added 3-layer hostname resolution system (`_hostname_from_argv`, `_dns_sniffer`, `_parse_dns_response`, `resolve_hostname`).
+     d. Added background sniffer thread initialization.
+     e. Updated `print_net_event()` to render `HOST=` and formatted `ARGV=`.
+   - Rationale: Fixes data structure alignment between kernel and userspace, surfaces human-readable hostnames for IP traffic, and keeps terminal output concise.

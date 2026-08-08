@@ -4,7 +4,13 @@ from bcc import BPF
 import os
 import sys
 import ctypes
+import socket
+import struct
 import subprocess
+import threading
+import re
+from urllib.parse import urlparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 
@@ -12,22 +18,50 @@ from datetime import datetime
 #  PATH SETUP
 # ─────────────────────────────────────────
 
-bpf_path = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    "../bpf/exec_monitor.c"
-)
+BPF_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../bpf")
 
-if not os.path.exists(bpf_path):
-    print(f"[ERROR] BPF source not found at: {bpf_path}")
-    sys.exit(1)
+# Order matters: common.h first, then the C modules
+BPF_SOURCES = [
+    "common.h",
+    "exec_monitor.c",
+    "file_monitor.c",
+    "net_monitor.c",
+    # "key_monitor.c",  # temporarily disabled
+]
+
+for fname in BPF_SOURCES:
+    path = os.path.join(BPF_DIR, fname)
+    if not os.path.exists(path):
+        print(f"[ERROR] BPF source not found: {path}")
+        sys.exit(1)
+
+
+# ─────────────────────────────────────────
+#  ASSEMBLE BPF SOURCE
+#  Concatenate common.h + all .c files into
+#  one compilation unit for BCC.
+# ─────────────────────────────────────────
+
+def assemble_bpf() -> str:
+    parts = []
+    for fname in BPF_SOURCES:
+        path = os.path.join(BPF_DIR, fname)
+        with open(path) as f:
+            src = f.read()
+        parts.append(f"\n/* ──── {fname} ──── */\n")
+        parts.append(src)
+    return "\n".join(parts)
 
 
 # ─────────────────────────────────────────
 #  COMPILE & LOAD
 # ─────────────────────────────────────────
 
-print("[*] Compiling BPF program...")
-b = BPF(src_file=bpf_path)
+print("[*] Assembling BPF modules…")
+bpf_text = assemble_bpf()
+
+print("[*] Compiling BPF program…")
+b = BPF(text=bpf_text)
 print("[*] BPF program loaded\n")
 
 
@@ -35,18 +69,229 @@ print("[*] BPF program loaded\n")
 #  SYMBOL HELPERS
 # ─────────────────────────────────────────
 
-def symbol_exists(sym):
+def symbol_exists(sym: str) -> bool:
     r = subprocess.run(
         ["grep", "-cw", sym, "/proc/kallsyms"],
-        capture_output=True, text=True
+        capture_output=True, text=True,
     )
     return r.returncode == 0 and int(r.stdout.strip()) > 0
 
-def find_symbol(candidates):
+
+def find_symbol(candidates: list) -> str | None:
     for sym in candidates:
         if symbol_exists(sym):
             return sym
     return None
+
+
+def get_cmdline(pid: int) -> str:
+    """Read /proc/<pid>/cmdline and return it as a human-readable string.
+
+    /proc/<pid>/cmdline stores argv NUL-separated; we join with spaces.
+    Returns an empty string if the process has already exited or access
+    is denied (which is fine — we just won't show ARGV for that event).
+    """
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+        # cmdline uses NUL as separator; strip trailing NUL and split
+        return raw.rstrip(b"\x00").replace(b"\x00", b" ").decode(errors="replace")
+    except (OSError, PermissionError):
+        return ""
+
+
+# ─────────────────────────────────────────
+#  HOSTNAME RESOLUTION
+#
+#  Three-layer approach:
+#    1. Parse URL directly from ARGV          (fast, synchronous)
+#    2. DNS sniffer  — captures port-53 UDP   (accurate, background)
+#    3. Reverse DNS  — gethostbyaddr fallback (async, cached)
+# ─────────────────────────────────────────
+
+# Shared cache: dotted-quad IP string → hostname string
+# '' means "we tried and found nothing"; None means "not tried yet"
+_IP_HOST: dict[str, str | None] = {}
+_IP_HOST_LOCK = threading.Lock()
+_RDNS_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="rdns")
+
+
+def _hostname_from_argv(argv: str) -> str:
+    """Layer 1 — extract hostname from a URL found in the argv string.
+
+    Works for: curl, wget, python -c 'requests.get("...")' etc.
+    Returns empty string if no URL token is found.
+    """
+    for token in argv.split():
+        try:
+            parsed = urlparse(token)
+            if parsed.scheme in ("http", "https", "ftp", "ftps") and parsed.hostname:
+                return parsed.hostname
+        except Exception:
+            pass
+    return ""
+
+
+def _rdns_worker(ip: str) -> None:
+    """Layer 3 — reverse DNS worker (runs in thread pool).
+
+    Populates _IP_HOST[ip] with the resolved hostname or '' on failure.
+    Short socket timeout so it never blocks the main thread noticeably.
+    """
+    try:
+        hostname = socket.gethostbyaddr(ip)[0]
+    except (socket.herror, socket.gaierror, OSError):
+        hostname = ""
+    with _IP_HOST_LOCK:
+        # Only write if not already set by the DNS sniffer (which is more accurate)
+        if _IP_HOST.get(ip) is None:
+            _IP_HOST[ip] = hostname
+
+
+def resolve_hostname(ip: str) -> str:
+    """Return best-known hostname for *ip*, scheduling a lookup if needed.
+
+    Always returns immediately:
+      - Returns a cached hostname if already resolved.
+      - Returns '' and queues an async reverse-DNS lookup otherwise.
+    The DNS sniffer (layer 2) may later populate the cache for future events.
+    """
+    with _IP_HOST_LOCK:
+        cached = _IP_HOST.get(ip)      # None = not tried; '' = tried, no result
+    if cached is not None:
+        return cached
+    # Not seen before — mark as pending and queue reverse DNS
+    with _IP_HOST_LOCK:
+        _IP_HOST[ip] = None            # mark pending (avoid double submission)
+    _RDNS_POOL.submit(_rdns_worker, ip)
+    return ""
+
+
+def _parse_dns_response(payload: bytes) -> list[tuple[str, str]]:
+    """Minimal DNS A-record parser.  Returns [(hostname, ip_str), …].
+
+    Only handles A records (type 1); CNAME chains are followed automatically
+    because the answer section lists them all before the terminal A record.
+    """
+    results: list[tuple[str, str]] = []
+    if len(payload) < 12:
+        return results
+
+    flags    = (payload[2] << 8) | payload[3]
+    if not (flags & 0x8000):           # QR bit: must be 1 (response)
+        return results
+
+    qd_count = (payload[4] << 8) | payload[5]
+    an_count = (payload[6] << 8) | payload[7]
+    if an_count == 0:
+        return results
+
+    def read_name(pos: int) -> tuple[str, int]:
+        """Decode a DNS name (with compression pointers). Returns (name, next_pos)."""
+        labels: list[str] = []
+        jumped = False
+        jump_return = 0
+        while pos < len(payload):
+            length = payload[pos]
+            if length == 0:
+                pos += 1
+                break
+            if (length & 0xC0) == 0xC0:           # compression pointer
+                if not jumped:
+                    jump_return = pos + 2
+                ptr = ((length & 0x3F) << 8) | payload[pos + 1]
+                pos = ptr
+                jumped = True
+            else:
+                pos += 1
+                labels.append(payload[pos: pos + length].decode(errors="replace"))
+                pos += length
+        if jumped:
+            pos = jump_return
+        return ".".join(labels), pos
+
+    pos = 12
+    # Skip question section
+    for _ in range(qd_count):
+        _, pos = read_name(pos)
+        pos += 4                        # QTYPE + QCLASS
+
+    # Collect the first QNAME as the canonical query name
+    query_name = ""
+    if pos > 12:
+        # Re-read the first question name from offset 12
+        query_name, _ = read_name(12)
+
+    # Parse answer section
+    last_cname = query_name
+    for _ in range(an_count):
+        if pos + 10 > len(payload):
+            break
+        name, pos = read_name(pos)
+        if pos + 10 > len(payload):
+            break
+        rtype    = (payload[pos]     << 8) | payload[pos + 1]
+        pos     += 8                    # TYPE(2) + CLASS(2) + TTL(4)
+        rdlength = (payload[pos] << 8) | payload[pos + 1]
+        pos     += 2
+
+        if rtype == 5:                  # CNAME — track alias chain
+            cname, _ = read_name(pos)
+            last_cname = cname or name
+        elif rtype == 1 and rdlength == 4:  # A record
+            ip_str = ".".join(str(b) for b in payload[pos: pos + 4])
+            # Use the original query name (most human-readable)
+            results.append((query_name or name, ip_str))
+
+        pos += rdlength
+
+    return results
+
+
+def _dns_sniffer() -> None:
+    """Layer 2 — Background thread that sniffs UDP port-53 DNS responses.
+
+    Captures raw IP/UDP packets, filters for src_port==53 (DNS responses),
+    parses A records, and populates _IP_HOST so NET_TCP events can show
+    the hostname the process actually resolved before connecting.
+    """
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_UDP)
+        sock.settimeout(1.0)
+    except OSError as exc:
+        print(f"[!] DNS sniffer unavailable: {exc}")
+        return
+
+    while True:
+        try:
+            pkt, _ = sock.recvfrom(4096)
+        except socket.timeout:
+            continue
+        except Exception:
+            continue
+
+        # Parse IP header to find IHL (length in 32-bit words) and src port
+        if len(pkt) < 20:
+            continue
+        ihl = (pkt[0] & 0x0F) * 4
+        if len(pkt) < ihl + 8:
+            continue
+
+        src_port = (pkt[ihl] << 8) | pkt[ihl + 1]
+        if src_port != 53:             # only DNS responses
+            continue
+
+        dns_payload = pkt[ihl + 8:]    # skip IP + UDP headers
+        try:
+            pairs = _parse_dns_response(dns_payload)
+        except Exception:
+            continue
+
+        with _IP_HOST_LOCK:
+            for hostname, ip in pairs:
+                if hostname and ip:
+                    # DNS sniffer wins over pending reverse-DNS results
+                    _IP_HOST[ip] = hostname
 
 
 # ─────────────────────────────────────────
@@ -55,56 +300,112 @@ def find_symbol(candidates):
 
 attached = {}
 
+# ── EXEC ──
 sym = find_symbol(["bprm_execve", "do_execveat_common"])
 if sym:
     b.attach_kprobe(event=sym, fn_name="trace_exec")
     attached["EXEC"] = sym
-    print(f"[+] EXEC  → {sym}")
+    print(f"[+] EXEC    → {sym}")
 else:
-    print("[-] EXEC  → not found")
+    print("[-] EXEC    → not found")
 
+# ── FORK ──
 sym = find_symbol(["kernel_clone", "_do_fork", "do_fork"])
 if sym:
     b.attach_kprobe(event=sym, fn_name="trace_fork")
     attached["FORK"] = sym
-    print(f"[+] FORK  → {sym}")
+    print(f"[+] FORK    → {sym}")
 else:
-    print("[-] FORK  → not found")
+    print("[-] FORK    → not found")
 
+# ── EXIT ──
 if symbol_exists("do_exit"):
     b.attach_kprobe(event="do_exit", fn_name="trace_exit")
     attached["EXIT"] = "do_exit"
-    print("[+] EXIT  → do_exit")
+    print("[+] EXIT    → do_exit")
 else:
-    print("[-] EXIT  → not found")
+    print("[-] EXIT    → not found")
 
+# ── OPEN ──
 sym = find_symbol(["do_sys_openat2", "do_sys_open"])
 if sym:
     b.attach_kprobe(event=sym, fn_name="trace_open")
     attached["OPEN"] = sym
-    print(f"[+] OPEN  → {sym}")
+    print(f"[+] OPEN    → {sym}")
 else:
-    print("[-] OPEN  → not found")
+    print("[-] OPEN    → not found")
 
-# KEY — tty_audit_add_data is the correct hook on kernel 6.17
-if symbol_exists("tty_audit_add_data"):
-    b.attach_kprobe(event="tty_audit_add_data", fn_name="trace_keys")
-    attached["KEY"] = "tty_audit_add_data"
-    print("[+] KEY   → tty_audit_add_data")
+# ── NET TCP ──
+if symbol_exists("tcp_v4_connect"):
+    b.attach_kprobe(event="tcp_v4_connect", fn_name="trace_tcp_connect")
+    attached["NET_TCP"] = "tcp_v4_connect"
+    print("[+] NET_TCP → tcp_v4_connect")
 else:
-    print("[-] KEY   → tty_audit_add_data not found")
+    print("[-] NET_TCP → tcp_v4_connect not found")
+
+# ── KEY (temporarily disabled) ──
+# if symbol_exists("tty_audit_add_data"):
+#     b.attach_kprobe(event="tty_audit_add_data", fn_name="trace_keys")
+#     attached["KEY"] = "tty_audit_add_data"
+#     print("[+] KEY     → tty_audit_add_data")
+# else:
+#     print("[-] KEY     → tty_audit_add_data not found")
 
 
 # ─────────────────────────────────────────
-#  CTYPES STRUCT
+#  CTYPES STRUCTS
+#  Must mirror the C structs in common.h
+#  exactly (field order, sizes, alignment).
+#
+#  Constants from common.h:
+#    ARGV_BUF_SZ  = 256
+#    FNAME_BUF_SZ = 256
+#    TASK_COMM_LEN = 16
 # ─────────────────────────────────────────
+
+ARGV_BUF_SZ  = 256
+FNAME_BUF_SZ = 256
+TASK_COMM_LEN = 16
+
+
+class Event(ctypes.Structure):
+    """Mirrors struct event in common.h (EXEC / FORK / EXIT / OPEN)."""
+    _fields_ = [
+        ("pid",       ctypes.c_uint32),
+        ("ppid",      ctypes.c_uint32),
+        ("cgroup_id", ctypes.c_uint64),
+        ("comm",      ctypes.c_char * TASK_COMM_LEN),
+        ("type",      ctypes.c_char * 16),
+        ("filename",  ctypes.c_char * FNAME_BUF_SZ),
+        ("argv",      ctypes.c_char * ARGV_BUF_SZ),
+    ]
+
+
+class NetEvent(ctypes.Structure):
+    """Mirrors struct net_event in common.h.
+
+    Field order matches C struct exactly (cgroup_id first to avoid
+    compiler-inserted 4-byte padding after pid u32).
+    """
+    _fields_ = [
+        ("cgroup_id", ctypes.c_uint64),   # 8 bytes — first, no padding
+        ("pid",       ctypes.c_uint32),
+        ("daddr",     ctypes.c_uint32),   # destination IPv4, host-byte-order
+        ("dport",     ctypes.c_uint16),   # destination port, host-byte-order
+        ("_pad",      ctypes.c_uint8 * 2),# explicit pad to align comm
+        ("comm",      ctypes.c_char * TASK_COMM_LEN),
+        ("type",      ctypes.c_char * 16),
+    ]
+
 
 class KeyEvent(ctypes.Structure):
+    """Mirrors struct key_event in common.h."""
     _fields_ = [
-        ("pid",   ctypes.c_uint32),
-        ("comm",  ctypes.c_char * 16),
-        ("buf",   ctypes.c_char * 64),
-        ("count", ctypes.c_uint32),
+        ("pid",       ctypes.c_uint32),
+        ("cgroup_id", ctypes.c_uint64),
+        ("comm",      ctypes.c_char * TASK_COMM_LEN),
+        ("buf",       ctypes.c_char * 64),
+        ("count",     ctypes.c_uint32),
     ]
 
 
@@ -117,7 +418,7 @@ IGNORE_COMMS = {
     "systemd", "systemd-oomd", "systemd-journal",
     "python3", "python",
     "gdbus", "dbus-daemon", "dconf-service",
-    "gvfsd", "InputThread","sudo" "GUsbEventThread",
+    "gvfsd", "InputThread", "GUsbEventThread",
     "gmain", "llvmpipe-1", "llvmpipe-0",
     # VS Code internals
     "code", "code-insiders", "node", "electron",
@@ -126,50 +427,31 @@ IGNORE_COMMS = {
 
 MY_PID = os.getpid()
 
-def is_noise(pid, comm, raw, count):
-    # filter own process
+
+def is_noise_key(pid: int, comm: str, raw: bytes, count: int) -> bool:
     if pid == MY_PID:
         return True
-
-    # filter by comm name — check FIRST before anything else
     if comm in IGNORE_COMMS:
         return True
-    if comm.startswith("kworker"):
-        return True
-    if comm.startswith("kthread"):
-        return True
-    if comm.startswith("code"):
-        return True
-    if comm.startswith("sudo"):        # catches sudo, sudo-helper etc
-        return True
-    if comm.startswith("systemd"):
-        return True
-    if comm.startswith("python"):
+    if any(comm.startswith(p) for p in
+           ("kworker", "kthread", "code", "sudo", "systemd", "python")):
         return True
 
-    # must have at least 1 real printable character
-    has_real = False
-    for bv in raw[:count]:
-        v = bv if isinstance(bv, int) else ord(bv)
-        if 0x21 <= v <= 0x7e:
-            has_real = True
-            break
-        if v in (0x0a, 0x0d, 0x7f, 0x03, 0x09):
-            has_real = True
-            break
-    if not has_real:
-        return True
-
-    return False
+    has_real = any(
+        0x21 <= (v if isinstance(v, int) else ord(v)) <= 0x7e
+        or (v if isinstance(v, int) else ord(v)) in (0x0a, 0x0d, 0x7f, 0x03, 0x09)
+        for v in raw[:count]
+    )
+    return not has_real
 
 
 # ─────────────────────────────────────────
 #  KEYSTROKE DECODER
 # ─────────────────────────────────────────
 
-def decode_keystrokes(raw, count):
+def decode_keystrokes(raw: bytes, count: int) -> str:
     out = ""
-    i   = 0
+    i = 0
     while i < count:
         bv = raw[i] if isinstance(raw[i], int) else ord(raw[i])
 
@@ -207,22 +489,47 @@ def decode_keystrokes(raw, count):
 
 
 # ─────────────────────────────────────────
+#  ARGV / FILENAME DECODER
+# ─────────────────────────────────────────
+
+def decode_argv(raw: bytes) -> str:
+    """
+    The argv region uses NUL bytes as argument separators.
+    Replace embedded NULs with spaces and strip trailing garbage.
+    """
+    s = raw.rstrip(b"\x00")
+    return s.replace(b"\x00", b" ").decode(errors="replace")
+
+
+def decode_filename(raw: bytes) -> str:
+    return raw.rstrip(b"\x00").decode(errors="replace")
+
+
+# ─────────────────────────────────────────
 #  COLORS
 # ─────────────────────────────────────────
 
 C = {
-    "EXEC":  "\033[92m",
-    "FORK":  "\033[94m",
-    "EXIT":  "\033[91m",
-    "OPEN":  "\033[93m",
-    "KEY":   "\033[95m",
-    "RESET": "\033[0m",
-    "DIM":   "\033[2m",
-    "BOLD":  "\033[1m",
+    "EXEC":    "\033[92m",   # bright green
+    "FORK":    "\033[94m",   # bright blue
+    "EXIT":    "\033[91m",   # bright red
+    "OPEN":    "\033[93m",   # bright yellow
+    "NET_TCP": "\033[96m",   # bright cyan
+    "KEY":     "\033[95m",   # bright magenta
+    "RESET":   "\033[0m",
+    "DIM":     "\033[2m",
+    "BOLD":    "\033[1m",
+    "CGRAY":   "\033[90m",   # dark gray — for cgroup_id
 }
 
-def timestamp():
+
+def timestamp() -> str:
     return datetime.now().strftime("%H:%M:%S")
+
+
+def fmt_cgroup(cgroup_id: int) -> str:
+    """Short representation of cgroup id — show last 6 hex digits."""
+    return f"cg={cgroup_id & 0xFFFFFF:06x}"
 
 
 # ─────────────────────────────────────────
@@ -230,59 +537,173 @@ def timestamp():
 # ─────────────────────────────────────────
 
 def print_process_event(cpu, data, size):
-    event    = b["events"].event(data)
-    etype    = event.type.decode(errors="replace").rstrip("\x00")
-    comm     = event.comm.decode(errors="replace").rstrip("\x00")
-    ppid_str = f"PPID={event.ppid:<6}" if event.ppid != 0 else " " * 12
-    color    = C.get(etype, "")
-    print(
+    """Handle events from the `events` perf buffer (EXEC/FORK/EXIT/OPEN)."""
+    ev    = ctypes.cast(data, ctypes.POINTER(Event)).contents
+    etype = ev.type.decode(errors="replace").rstrip("\x00")
+    comm  = ev.comm.decode(errors="replace").rstrip("\x00")
+    color = C.get(etype, "")
+
+    ppid_str = f"PPID={ev.ppid:<6}" if ev.ppid != 0 else " " * 11
+
+    line = (
         f"{C['DIM']}{timestamp()}{C['RESET']} "
-        f"{color}{C['BOLD']}[{etype:<4}]{C['RESET']} "
-        f"PID={event.pid:<6} {ppid_str} COMM={comm}"
+        f"{color}{C['BOLD']}[{etype:<7}]{C['RESET']} "
+        f"PID={ev.pid:<6} {ppid_str} "
+        f"{C['CGRAY']}{fmt_cgroup(ev.cgroup_id)}{C['RESET']} "
+        f"COMM={comm}"
     )
+
+    # Append enriched fields where present
+    if etype == "EXEC":
+        argv = decode_argv(bytes(ev.argv))
+        if argv:
+            line += f"  ARGV={argv!r}"
+
+    elif etype == "OPEN":
+        fname = decode_filename(bytes(ev.filename))
+        if fname:
+            line += f"  FILE={fname!r}"
+
+    print(line)
+
+
+def print_net_event(cpu, data, size):
+    """Handle events from the `net_events` perf buffer (NET_TCP)."""
+    ev   = ctypes.cast(data, ctypes.POINTER(NetEvent)).contents
+    comm = ev.comm.decode(errors="replace").rstrip("\x00")
+
+    # Convert 32-bit host-byte-order int → dotted quad
+    try:
+        daddr_str = socket.inet_ntoa(struct.pack("!I", ev.daddr))
+    except Exception:
+        daddr_str = f"0x{ev.daddr:08x}"
+
+    # Port label — show well-known service names for readability
+    port = ev.dport
+    port_label = {
+        80:   "HTTP",
+        443:  "HTTPS",
+        8080: "HTTP-ALT",
+        8443: "HTTPS-ALT",
+        21:   "FTP",
+        22:   "SSH",
+        25:   "SMTP",
+        53:   "DNS",
+        3306: "MySQL",
+        5432: "PostgreSQL",
+        6379: "Redis",
+        27017:"MongoDB",
+    }.get(port, str(port))
+
+    # Read full argv from /proc to surface URLs, hostnames, flags, etc.
+    cmdline = get_cmdline(ev.pid)
+
+    # ── Hostname resolution (3-layer) ────────────────────────────────
+    # Layer 1: extract from ARGV (instant, works for curl/wget/scripts)
+    hostname = _hostname_from_argv(cmdline) if cmdline else ""
+    url_token = hostname  # non-empty only when we got it from a URL in ARGV
+    # Layer 2/3: look up DNS cache / schedule async reverse-DNS
+    if not hostname:
+        hostname = resolve_hostname(daddr_str)
+    # ─────────────────────────────────────────────────────────────────
+
+    # ── Smart ARGV trimming ──────────────────────────────────────────
+    # Full Chrome/Electron/utility cmdlines carry hundreds of flags that
+    # add no value once we have HOST=.  Show only what's informative:
+    #
+    #   • URL found in ARGV  → show just the URL token (HOST= already set)
+    #   • subprocess with --type= flag (browser child process)
+    #                        → show only the binary name
+    #   • anything else      → show cmdline, truncated to 120 chars
+    argv_display = ""
+    if cmdline:
+        if url_token:
+            # We already have HOST= from the URL; just echo the URL itself
+            argv_display = url_token
+        elif "--type=" in cmdline or "--utility-sub-type=" in cmdline:
+            # Browser/Electron child process — binary name only
+            binary = cmdline.split()[0] if cmdline else ""
+            argv_display = f"{binary} [+flags]"
+        else:
+            # Generic process — truncate long lines
+            argv_display = cmdline if len(cmdline) <= 120 else cmdline[:117] + "…"
+    # ─────────────────────────────────────────────────────────────────
+
+    line = (
+        f"{C['DIM']}{timestamp()}{C['RESET']} "
+        f"{C['NET_TCP']}{C['BOLD']}[NET_TCP]{C['RESET']} "
+        f"PID={ev.pid:<6} {'':11} "
+        f"{C['CGRAY']}{fmt_cgroup(ev.cgroup_id)}{C['RESET']} "
+        f"COMM={comm:<20} "
+        f"DST={daddr_str}:{port_label}"
+    )
+
+    if hostname:
+        line += f"  HOST={hostname}"
+    if cmdline:
+        line += f"  ARGV={cmdline!r}"
+    if argv_display:
+        line += f"  ARGV={argv_display!r}"
+
+    print(line)
 
 
 def print_key_event(cpu, data, size):
-    event = ctypes.cast(data, ctypes.POINTER(KeyEvent)).contents
-    comm  = event.comm.decode(errors="replace").rstrip("\x00")
-    raw   = bytes(event.buf[:event.count])
+    """Handle events from the `key_events` perf buffer (KEY)."""
+    ev   = ctypes.cast(data, ctypes.POINTER(KeyEvent)).contents
+    comm = ev.comm.decode(errors="replace").rstrip("\x00")
+    raw  = bytes(ev.buf[:ev.count])
 
-    if is_noise(event.pid, comm, raw, event.count):
+    if is_noise_key(ev.pid, comm, raw, ev.count):
         return
 
-    keys = decode_keystrokes(raw, event.count)
+    keys = decode_keystrokes(raw, ev.count)
     if not keys:
         return
 
     print(
         f"{C['DIM']}{timestamp()}{C['RESET']} "
-        f"{C['KEY']}{C['BOLD']}[KEY ]{C['RESET']} "
-        f"PID={event.pid:<6} {'':12} "
+        f"{C['KEY']}{C['BOLD']}[KEY    ]{C['RESET']} "
+        f"PID={ev.pid:<6} {'':11} "
+        f"{C['CGRAY']}{fmt_cgroup(ev.cgroup_id)}{C['RESET']} "
         f"COMM={comm:<20} INPUT={keys!r}"
     )
 
 
 # ─────────────────────────────────────────
-#  REGISTER BUFFERS
+#  REGISTER PERF BUFFERS
 # ─────────────────────────────────────────
 
 b["events"].open_perf_buffer(print_process_event, page_cnt=64)
-b["key_events"].open_perf_buffer(print_key_event,  page_cnt=64)
+b["net_events"].open_perf_buffer(print_net_event,     page_cnt=32)
+# b["key_events"].open_perf_buffer(print_key_event,     page_cnt=64)  # temporarily disabled
+
+
+# ─────────────────────────────────────────
+#  START BACKGROUND THREADS
+# ─────────────────────────────────────────
+
+_sniffer_thread = threading.Thread(
+    target=_dns_sniffer, daemon=True, name="dns-sniffer"
+)
+_sniffer_thread.start()
+print("[+] DNS sniffer started (port-53 UDP → hostname cache)")
 
 
 # ─────────────────────────────────────────
 #  BANNER
 # ─────────────────────────────────────────
 
-W = 58
+W = 66
 print("\n" + "═" * W)
-print(f"  {C['BOLD']}eBPF System Monitor{C['RESET']}  —  process + keystrokes")
+print(f"  {C['BOLD']}eBPF System Monitor{C['RESET']}  —  process · file · network · keys")
 print("═" * W)
 print(f"  Kernel  : {subprocess.getoutput('uname -r')}")
 print(f"  Hooked  : {', '.join(attached.keys())}")
 print(
-    f"  \033[92mEXEC\033[0m  \033[94mFORK\033[0m  "
-    f"\033[91mEXIT\033[0m  \033[93mOPEN\033[0m  \033[95mKEY\033[0m"
+    f"  {C['EXEC']}EXEC{C['RESET']}  {C['FORK']}FORK{C['RESET']}  "
+    f"{C['EXIT']}EXIT{C['RESET']}  {C['OPEN']}OPEN{C['RESET']}  "
+    f"{C['NET_TCP']}NET_TCP{C['RESET']}  {C['KEY']}KEY{C['RESET']}"
 )
 print(f"  Ctrl+C to stop")
 print("═" * W)
@@ -297,5 +718,5 @@ while True:
     try:
         b.perf_buffer_poll(timeout=100)
     except KeyboardInterrupt:
-        print(f"\n{C['DIM']}[*] Stopping...{C['RESET']}")
+        print(f"\n{C['DIM']}[*] Stopping…{C['RESET']}")
         sys.exit(0)

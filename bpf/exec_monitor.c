@@ -1,29 +1,19 @@
-#include <uapi/linux/ptrace.h>
-#include <linux/sched.h>
-#include <linux/tty.h>
-#include <linux/uio.h>
+/* ═══════════════════════════════════════════════════════════════
+ * exec_monitor.c  —  EXEC / FORK / EXIT probes
+ *
+ * Probe targets (resolved at runtime by monitor.py):
+ *   EXEC  → bprm_execve  or  do_execveat_common
+ *   FORK  → kernel_clone or  _do_fork  or  do_fork
+ *   EXIT  → do_exit
+ *
+ * Stack note:
+ *   struct event is 560 bytes > 512-byte BPF stack limit.
+ *   We use event_heap (BPF_PERCPU_ARRAY) declared in common.h
+ *   as a per-CPU scratch buffer and get a pointer from it.
+ *   __builtin_memset clears it before each use.
+ * ═══════════════════════════════════════════════════════════════ */
 
-
-/* ─── PROCESS EVENT STRUCT ─── */
-struct event {
-    u32  pid;
-    u32  ppid;
-    char comm[TASK_COMM_LEN];
-    char type[16];
-};
-
-BPF_PERF_OUTPUT(events);
-
-
-/* ─── KEY EVENT STRUCT ─── */
-struct key_event {
-    u32  pid;
-    char comm[TASK_COMM_LEN];
-    char buf[64];
-    u32  count;
-};
-
-BPF_PERF_OUTPUT(key_events);
+/* common.h is prepended by the Python loader — do not include here */
 
 
 /* ══════════════════════════════
@@ -31,15 +21,47 @@ BPF_PERF_OUTPUT(key_events);
    ══════════════════════════════ */
 int trace_exec(struct pt_regs *ctx)
 {
-    struct event e = {};
-    struct task_struct *task;
+    /* ── get per-cpu scratch buffer (avoids 512-byte stack limit) ── */
+    u32 zero = 0;
+    struct event *e = event_heap.lookup(&zero);
+    if (!e) return 0;
+    __builtin_memset(e, 0, sizeof(*e));
+
+    /* ── identity ── */
     u64 pid_tgid = bpf_get_current_pid_tgid();
-    e.pid = pid_tgid >> 32;
-    task = (struct task_struct *)bpf_get_current_task();
-    e.ppid = task->real_parent->tgid;
-    bpf_get_current_comm(&e.comm, sizeof(e.comm));
-    __builtin_memcpy(e.type, "EXEC", 4);
-    events.perf_submit(ctx, &e, sizeof(e));
+    e->pid       = pid_tgid >> 32;
+    e->cgroup_id = bpf_get_current_cgroup_id();
+
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    e->ppid = task->real_parent->tgid;
+    bpf_get_current_comm(&e->comm, sizeof(e->comm));
+    __builtin_memcpy(e->type, "EXEC", 4);
+
+    /* ── argv capture ─────────────────────────────────────────────
+     * task->mm->arg_start points to the raw argv region in the
+     * process's virtual address space (set up by the kernel just
+     * before exec returns to user-space).  We read up to
+     * ARGV_BUF_SZ bytes; embedded NUL bytes separate individual
+     * arguments, which user-space can split on '\0'.
+     * ──────────────────────────────────────────────────────────── */
+    struct mm_struct *mm = NULL;
+    bpf_probe_read_kernel(&mm, sizeof(mm), &task->mm);
+
+    if (mm) {
+        u64 arg_start = 0, arg_end = 0;
+        bpf_probe_read_kernel(&arg_start, sizeof(arg_start), &mm->arg_start);
+        bpf_probe_read_kernel(&arg_end,   sizeof(arg_end),   &mm->arg_end);
+
+        u64 arg_len = arg_end - arg_start;
+        if (arg_len > ARGV_BUF_SZ)
+            arg_len = ARGV_BUF_SZ;
+
+        /* bpf_probe_read_user: argv lives in user address space */
+        if (arg_len > 0)
+            bpf_probe_read_user(e->argv, arg_len, (void *)arg_start);
+    }
+
+    events.perf_submit(ctx, e, sizeof(*e));
     return 0;
 }
 
@@ -49,15 +71,21 @@ int trace_exec(struct pt_regs *ctx)
    ══════════════════════════════ */
 int trace_fork(struct pt_regs *ctx)
 {
-    struct event e = {};
-    struct task_struct *task;
+    u32 zero = 0;
+    struct event *e = event_heap.lookup(&zero);
+    if (!e) return 0;
+    __builtin_memset(e, 0, sizeof(*e));
+
     u64 pid_tgid = bpf_get_current_pid_tgid();
-    e.pid = pid_tgid >> 32;
-    task = (struct task_struct *)bpf_get_current_task();
-    e.ppid = task->real_parent->tgid;
-    bpf_get_current_comm(&e.comm, sizeof(e.comm));
-    __builtin_memcpy(e.type, "FORK", 4);
-    events.perf_submit(ctx, &e, sizeof(e));
+    e->pid       = pid_tgid >> 32;
+    e->cgroup_id = bpf_get_current_cgroup_id();
+
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    e->ppid = task->real_parent->tgid;
+    bpf_get_current_comm(&e->comm, sizeof(e->comm));
+    __builtin_memcpy(e->type, "FORK", 4);
+
+    events.perf_submit(ctx, e, sizeof(*e));
     return 0;
 }
 
@@ -67,67 +95,19 @@ int trace_fork(struct pt_regs *ctx)
    ══════════════════════════════ */
 int trace_exit(struct pt_regs *ctx)
 {
-    struct event e = {};
-    u64 pid_tgid = bpf_get_current_pid_tgid();
-    e.pid = pid_tgid >> 32;
-    e.ppid = 0;
-    bpf_get_current_comm(&e.comm, sizeof(e.comm));
-    __builtin_memcpy(e.type, "EXIT", 4);
-    events.perf_submit(ctx, &e, sizeof(e));
-    return 0;
-}
-
-
-/* ══════════════════════════════
-   OPEN
-   ══════════════════════════════ */
-int trace_open(struct pt_regs *ctx)
-{
-    struct event e = {};
-    u64 pid_tgid = bpf_get_current_pid_tgid();
-    e.pid = pid_tgid >> 32;
-    e.ppid = 0;
-    bpf_get_current_comm(&e.comm, sizeof(e.comm));
-    __builtin_memcpy(e.type, "OPEN", 4);
-    events.perf_submit(ctx, &e, sizeof(e));
-    return 0;
-}
-
-
-/* ══════════════════════════════
-   KEYLOG
-   tty_audit_add_data signature:
-   (struct tty_struct *tty,
-    const void *data,
-    size_t size)
-   Called when bash reads keystrokes
-   via copy_from_read_buf
-   ══════════════════════════════ */
-int trace_keys(struct pt_regs *ctx)
-{
-    struct key_event e = {};
+    u32 zero = 0;
+    struct event *e = event_heap.lookup(&zero);
+    if (!e) return 0;
+    __builtin_memset(e, 0, sizeof(*e));
 
     u64 pid_tgid = bpf_get_current_pid_tgid();
-    u32 pid = pid_tgid >> 32;
-    if (pid < 100) return 0;
-    e.pid = pid;
+    e->pid       = pid_tgid >> 32;
+    e->ppid      = 0;
+    e->cgroup_id = bpf_get_current_cgroup_id();
 
-    bpf_get_current_comm(&e.comm, sizeof(e.comm));
+    bpf_get_current_comm(&e->comm, sizeof(e->comm));
+    __builtin_memcpy(e->type, "EXIT", 4);
 
-    // filter kernel threads
-    if (e.comm[0] == 'k' && e.comm[1] == 'w') return 0;
-    if (e.comm[0] == 'k' && e.comm[1] == 's') return 0;
-
-    // tty_audit_add_data(tty*, data*, size)
-    char *cp = (char *)PT_REGS_PARM2(ctx);
-    u64   n  = (u64)PT_REGS_PARM3(ctx);
-
-    if (n == 0 || cp == 0) return 0;
-    e.count = (u32)(n & 0x3f);
-    if (e.count == 0) e.count = 1;
-
-    bpf_probe_read_kernel(&e.buf, sizeof(e.buf), cp);
-
-    key_events.perf_submit(ctx, &e, sizeof(e));
+    events.perf_submit(ctx, e, sizeof(*e));
     return 0;
 }
