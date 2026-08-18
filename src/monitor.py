@@ -9,6 +9,8 @@ import struct
 import subprocess
 import threading
 import re
+import time
+from collections import Counter, defaultdict
 from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -343,6 +345,26 @@ if symbol_exists("tcp_v4_connect"):
 else:
     print("[-] NET_TCP → tcp_v4_connect not found")
 
+# ── PACKET TELEMETRY (TX / RX) ──
+_tp_attached = []
+try:
+    b.attach_tracepoint(tp="net:net_dev_xmit",       fn_name="trace_pkt_tx")
+    _tp_attached.append("net:net_dev_xmit (TX)")
+except Exception as _e:
+    print(f"[!] PKT_TX tracepoint unavailable: {_e}")
+
+try:
+    b.attach_tracepoint(tp="net:netif_receive_skb",   fn_name="trace_pkt_rx")
+    _tp_attached.append("net:netif_receive_skb (RX)")
+except Exception as _e:
+    print(f"[!] PKT_RX tracepoint unavailable: {_e}")
+
+if _tp_attached:
+    attached["PKT"] = ", ".join(_tp_attached)
+    print(f"[+] PKT     → {attached['PKT']}")
+else:
+    print("[-] PKT     → no packet tracepoints attached")
+
 # ── KEY (temporarily disabled) ──
 # if symbol_exists("tty_audit_add_data"):
 #     b.attach_kprobe(event="tty_audit_add_data", fn_name="trace_keys")
@@ -398,6 +420,25 @@ class NetEvent(ctypes.Structure):
     ]
 
 
+class PktEvent(ctypes.Structure):
+    """Mirrors struct pkt_event in common.h.
+
+    Carries per-packet telemetry: 5-tuple, direction, byte count, timestamp.
+    dir=0 → outbound (TX),  dir=1 → inbound (RX).
+    """
+    _fields_ = [
+        ("ts_ns",   ctypes.c_uint64),
+        ("saddr",   ctypes.c_uint32),   # source IPv4, host-byte-order
+        ("daddr",   ctypes.c_uint32),   # dest IPv4
+        ("sport",   ctypes.c_uint16),
+        ("dport",   ctypes.c_uint16),
+        ("proto",   ctypes.c_uint8),    # 6=TCP, 17=UDP
+        ("dir",     ctypes.c_uint8),    # 0=TX, 1=RX
+        ("_pad",    ctypes.c_uint8 * 2),
+        ("pkt_len", ctypes.c_uint32),
+    ]
+
+
 class KeyEvent(ctypes.Structure):
     """Mirrors struct key_event in common.h."""
     _fields_ = [
@@ -407,6 +448,273 @@ class KeyEvent(ctypes.Structure):
         ("buf",       ctypes.c_char * 64),
         ("count",     ctypes.c_uint32),
     ]
+
+
+# ─────────────────────────────────────────
+#  NETWORK TELEMETRY AGGREGATION
+# ─────────────────────────────────────────
+
+# Private addresses (RFC 1918 + loopback) — used for direction labelling
+_PRIVATE_NETS = [
+    (0xC0A80000, 0xFFFF0000),  # 192.168.0.0/16
+    (0xAC100000, 0xFFF00000),  # 172.16.0.0/12
+    (0x0A000000, 0xFF000000),  # 10.0.0.0/8
+    (0x7F000000, 0xFF000000),  # 127.0.0.0/8
+]
+
+
+def _is_private(ip_int: int) -> bool:
+    return any((ip_int & mask) == net for net, mask in _PRIVATE_NETS)
+
+
+def _ip_str(ip_int: int) -> str:
+    """Convert a host-byte-order u32 to dotted-quad string."""
+    return socket.inet_ntoa(struct.pack("!I", ip_int))
+
+
+def _humanize_bytes(n: int) -> str:
+    """Format byte count as human-readable string."""
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+PROTO_NAME = {6: "TCP", 17: "UDP"}
+PORT_LABELS = {
+    80: "HTTP", 443: "HTTPS", 8080: "HTTP-ALT", 8443: "HTTPS-ALT",
+    21: "FTP", 22: "SSH", 25: "SMTP", 53: "DNS",
+    3306: "MySQL", 5432: "PostgreSQL", 6379: "Redis", 27017: "MongoDB",
+    8888: "Jupyter", 6443: "K8s-API", 2379: "etcd",
+}
+
+
+class _FlowStats:
+    """Per-flow counters updated in-place."""
+    __slots__ = ("packets", "bytes", "last_ts", "proto", "dir")
+
+    def __init__(self, proto: int, direction: int):
+        self.packets  = 0
+        self.bytes    = 0
+        self.last_ts  = 0
+        self.proto    = proto
+        self.dir      = direction  # 0=out, 1=in
+
+
+class NetTelemetry:
+    """Thread-safe aggregator for packet-level network telemetry.
+
+    Updated from the pkt_events perf buffer callback on every packet.
+    The stats reporter thread reads snapshots every REPORT_INTERVAL_S.
+    """
+
+    REPORT_INTERVAL_S = 5
+    TOP_N = 5
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._reset_window()
+        # Lifetime stats (never reset)
+        self._unique_flows: set = set()
+        self._conn_freq: Counter = Counter()  # 5-tuple → # connects
+
+    # ── internal ──────────────────────────────────────────────────
+
+    def _reset_window(self):
+        """Reset per-window accumulators (called at start of each interval)."""
+        self.pkts_in      = 0
+        self.pkts_out     = 0
+        self.bytes_in     = 0
+        self.bytes_out    = 0
+        self.proto_pkts   = defaultdict(int)  # proto → packets
+        self.src_ip_ctr   = Counter()
+        self.dst_ip_ctr   = Counter()
+        self.dst_port_ctr = Counter()
+        # active flows: 5-tuple → _FlowStats (kept across resets)
+        if not hasattr(self, "_flows"):
+            self._flows: dict = {}
+
+    # ── public API (called from pkt callback, any thread) ──────────
+
+    def record(self, ev: PktEvent):
+        saddr = ev.saddr
+        daddr = ev.daddr
+        sport = ev.sport
+        dport = ev.dport
+        proto = ev.proto
+        direction = ev.dir   # 0=TX, 1=RX
+        pkt_len = ev.pkt_len
+        ts = ev.ts_ns
+
+        flow_key = (saddr, daddr, sport, dport, proto)
+
+        with self._lock:
+            if direction == 0:   # outbound
+                self.pkts_out  += 1
+                self.bytes_out += pkt_len
+            else:                # inbound
+                self.pkts_in   += 1
+                self.bytes_in  += pkt_len
+
+            self.proto_pkts[proto] += 1
+
+            src_str = _ip_str(saddr)
+            dst_str = _ip_str(daddr)
+            self.src_ip_ctr[src_str]      += 1
+            self.dst_ip_ctr[dst_str]      += 1
+            self.dst_port_ctr[dport]      += 1
+
+            # Flow table
+            if flow_key not in self._flows:
+                self._flows[flow_key] = _FlowStats(proto, direction)
+                self._unique_flows.add(flow_key)
+            fs = self._flows[flow_key]
+            fs.packets += 1
+            fs.bytes   += pkt_len
+            fs.last_ts  = ts
+
+    def record_connect(self, daddr: int, dport: int):
+        """Called by the NET_TCP connect event handler to track connection frequency."""
+        key = (_ip_str(daddr), dport)
+        with self._lock:
+            self._conn_freq[key] += 1
+
+    # ── snapshot for reporting ─────────────────────────────────────
+
+    def snapshot(self) -> dict:
+        """Return a copy of current window stats and reset window counters."""
+        with self._lock:
+            # Prune stale flows (last packet > 60 s ago)
+            now = time.monotonic_ns()
+            stale_threshold = 60 * 10**9
+            stale = [
+                k for k, fs in self._flows.items()
+                if (now - fs.last_ts) > stale_threshold
+            ]
+            for k in stale:
+                del self._flows[k]
+
+            snap = {
+                "pkts_in":      self.pkts_in,
+                "pkts_out":     self.pkts_out,
+                "bytes_in":     self.bytes_in,
+                "bytes_out":    self.bytes_out,
+                "active_flows": len(self._flows),
+                "unique_flows": len(self._unique_flows),
+                "tcp_flows":    sum(1 for fs in self._flows.values() if fs.proto == 6),
+                "udp_flows":    sum(1 for fs in self._flows.values() if fs.proto == 17),
+                "top_src_ips":  self.src_ip_ctr.most_common(self.TOP_N),
+                "top_dst_ips":  self.dst_ip_ctr.most_common(self.TOP_N),
+                "top_dst_ports":self.dst_port_ctr.most_common(self.TOP_N),
+                "top_conn":     self._conn_freq.most_common(self.TOP_N),
+                "window_s":     self.REPORT_INTERVAL_S,
+            }
+            self._reset_window()
+        return snap
+
+
+# Singleton aggregator — created once the BPF program is loaded
+_net_telemetry: "NetTelemetry | None" = None
+
+
+def print_pkt_event(cpu, data, size):
+    """perf buffer callback for pkt_events — feeds the NetTelemetry aggregator."""
+    global _net_telemetry
+    if _net_telemetry is None:
+        return
+    ev = ctypes.cast(data, ctypes.POINTER(PktEvent)).contents
+    _net_telemetry.record(ev)
+
+
+def _flow_stats_reporter(telemetry: NetTelemetry):
+    """Background thread: every REPORT_INTERVAL_S seconds print a telemetry table."""
+    interval = NetTelemetry.REPORT_INTERVAL_S
+    W = 66
+    CYAN  = C["NET_TCP"]
+    BOLD  = C["BOLD"]
+    RESET = C["RESET"]
+    DIM   = C["DIM"]
+    GRAY  = C["CGRAY"]
+
+    while True:
+        time.sleep(interval)
+        s = telemetry.snapshot()
+
+        total_pkts  = s["pkts_in"] + s["pkts_out"]
+        total_bytes = s["bytes_in"] + s["bytes_out"]
+
+        # Rate in bytes/s over the window
+        rate_in  = s["bytes_in"]  / interval
+        rate_out = s["bytes_out"] / interval
+
+        lines = []
+        lines.append(f"\n{CYAN}{'═' * W}{RESET}")
+        lines.append(
+            f"{CYAN}{BOLD}  Network Telemetry  "
+            f"{DIM}(last {interval}s  —  {datetime.now().strftime('%H:%M:%S')})"
+            f"{RESET}"
+        )
+        lines.append(f"{CYAN}{'─' * W}{RESET}")
+
+        lines.append(
+            f"  Packets     : {BOLD}{s['pkts_in']:>7,}{RESET} in  /  "
+            f"{BOLD}{s['pkts_out']:>7,}{RESET} out  "
+            f"{GRAY}(total {total_pkts:,}){RESET}"
+        )
+        lines.append(
+            f"  Bytes       : {BOLD}{_humanize_bytes(s['bytes_in']):>10}{RESET} in  /  "
+            f"{BOLD}{_humanize_bytes(s['bytes_out']):>10}{RESET} out  "
+            f"{GRAY}(total {_humanize_bytes(total_bytes)}){RESET}"
+        )
+        lines.append(
+            f"  Rate        : {BOLD}{_humanize_bytes(int(rate_in))}/s{RESET} ↓   "
+            f"{BOLD}{_humanize_bytes(int(rate_out))}/s{RESET} ↑"
+        )
+        lines.append(
+            f"  Active flows: {BOLD}{s['active_flows']}{RESET}   "
+            f"Unique flows: {BOLD}{s['unique_flows']}{RESET} (lifetime)"
+        )
+        lines.append(
+            f"  TCP flows   : {BOLD}{s['tcp_flows']}{RESET}   "
+            f"UDP flows: {BOLD}{s['udp_flows']}{RESET}"
+        )
+
+        def _port_label(p: int) -> str:
+            name = PORT_LABELS.get(p, "")
+            return f"{p}/{name}" if name else str(p)
+
+        if s["top_src_ips"]:
+            lines.append(f"{CYAN}  {'─' * (W-2)}{RESET}")
+            lines.append(f"  {BOLD}Top Source IPs{RESET}")
+            for ip, cnt in s["top_src_ips"]:
+                host = _IP_HOST.get(ip, "") or ""
+                label = f"{ip:<18}" + (f"  ({host})" if host else "")
+                lines.append(f"    {label:<40} {cnt:>6} pkts")
+
+        if s["top_dst_ips"]:
+            lines.append(f"{CYAN}  {'─' * (W-2)}{RESET}")
+            lines.append(f"  {BOLD}Top Destination IPs{RESET}")
+            for ip, cnt in s["top_dst_ips"]:
+                host = _IP_HOST.get(ip, "") or ""
+                label = f"{ip:<18}" + (f"  ({host})" if host else "")
+                lines.append(f"    {label:<40} {cnt:>6} pkts")
+
+        if s["top_dst_ports"]:
+            lines.append(f"{CYAN}  {'─' * (W-2)}{RESET}")
+            lines.append(f"  {BOLD}Top Destination Ports{RESET}")
+            for port, cnt in s["top_dst_ports"]:
+                lines.append(f"    {_port_label(port):<20} {cnt:>6} pkts")
+
+        if s["top_conn"]:
+            lines.append(f"{CYAN}  {'─' * (W-2)}{RESET}")
+            lines.append(f"  {BOLD}Connection Frequency (TCP connects){RESET}")
+            for (ip, port), cnt in s["top_conn"]:
+                host = _IP_HOST.get(ip, "") or ip
+                lines.append(f"    {host}:{_port_label(port):<22} {cnt:>4} connects")
+
+        lines.append(f"{CYAN}{'═' * W}{RESET}\n")
+        print("\n".join(lines))
 
 
 # ─────────────────────────────────────────
@@ -640,10 +948,16 @@ def print_net_event(cpu, data, size):
 
     if hostname:
         line += f"  HOST={hostname}"
-    if cmdline:
-        line += f"  ARGV={cmdline!r}"
+    # Show ARGV only once — prefer the trimmed version if available
     if argv_display:
         line += f"  ARGV={argv_display!r}"
+    elif cmdline:
+        line += f"  ARGV={cmdline!r}"
+
+    # Feed connection-frequency counter in the telemetry aggregator
+    global _net_telemetry
+    if _net_telemetry is not None:
+        _net_telemetry.record_connect(ev.daddr, ev.dport)
 
     print(line)
 
@@ -676,6 +990,7 @@ def print_key_event(cpu, data, size):
 
 b["events"].open_perf_buffer(print_process_event, page_cnt=64)
 b["net_events"].open_perf_buffer(print_net_event,     page_cnt=32)
+b["pkt_events"].open_perf_buffer(print_pkt_event,     page_cnt=256)
 # b["key_events"].open_perf_buffer(print_key_event,     page_cnt=64)  # temporarily disabled
 
 
@@ -688,6 +1003,17 @@ _sniffer_thread = threading.Thread(
 )
 _sniffer_thread.start()
 print("[+] DNS sniffer started (port-53 UDP → hostname cache)")
+
+# ── Start NetTelemetry aggregator + reporter ──
+_net_telemetry = NetTelemetry()
+_reporter_thread = threading.Thread(
+    target=_flow_stats_reporter,
+    args=(_net_telemetry,),
+    daemon=True,
+    name="net-telemetry-reporter",
+)
+_reporter_thread.start()
+print(f"[+] Net telemetry reporter started (every {NetTelemetry.REPORT_INTERVAL_S}s)")
 
 
 # ─────────────────────────────────────────

@@ -68,6 +68,36 @@ struct net_event {
 BPF_PERF_OUTPUT(net_events);
 
 
+/* ── Packet Telemetry Event ───────────────────────────────────────
+ *
+ *  Emitted for every TCP/UDP packet on TX (net_dev_xmit tracepoint)
+ *  and RX (netif_receive_skb tracepoint).
+ *
+ *  Fields:
+ *    ts_ns   — kernel monotonic timestamp (bpf_ktime_get_ns)
+ *    saddr   — source IPv4, host-byte-order
+ *    daddr   — destination IPv4, host-byte-order
+ *    sport   — source port, host-byte-order
+ *    dport   — destination port, host-byte-order
+ *    proto   — IPPROTO_TCP (6) or IPPROTO_UDP (17)
+ *    dir     — 0 = outbound (TX), 1 = inbound (RX)
+ *    pkt_len — total IP packet length in bytes
+ * ─────────────────────────────────────────────────────────────── */
+struct pkt_event {
+    u64  ts_ns;
+    u32  saddr;
+    u32  daddr;
+    u16  sport;
+    u16  dport;
+    u8   proto;
+    u8   dir;       /* 0=TX/outbound  1=RX/inbound */
+    u8   _pad[2];
+    u32  pkt_len;
+};
+
+BPF_PERF_OUTPUT(pkt_events);
+
+
 /* ── Keystroke Event (temporarily disabled — key_monitor.c excluded)
  *
 struct key_event {

@@ -40,4 +40,133 @@ important : made code moduler and file name to like which file is geing open or 
      c. Added 3-layer hostname resolution system (`_hostname_from_argv`, `_dns_sniffer`, `_parse_dns_response`, `resolve_hostname`).
      d. Added background sniffer thread initialization.
      e. Updated `print_net_event()` to render `HOST=` and formatted `ARGV=`.
-   - Rationale: Fixes data structure alignment between kernel and userspace, surfaces human-readable hostnames for IP traffic, and keeps terminal output concise.
+    - Rationale: Fixes data structure alignment between kernel and userspace, surfaces human-readable hostnames for IP traffic, and keeps terminal output concise.
+
+
+===============================================================================
+Date: 2026-08-18  (Tuesday)
+Title: eBPF Network Monitor - Full Packet & Flow Telemetry System
+===============================================================================
+
+GOAL: Upgrade the network monitoring system to collect and aggregate full
+packet-level telemetry at the Linux kernel/network level using eBPF.
+
+Metrics now collected:
+  - Source IP, Destination IP
+  - Source port, Destination port
+  - Protocol (TCP / UDP)
+  - Packet count (inbound + outbound)
+  - Byte count (inbound + outbound)
+  - TCP connection activity (via existing tcp_v4_connect probe)
+  - UDP activity (via RX/TX tracepoints)
+  - Number of active flows (live flow table, stale entries pruned after 60s)
+  - Number of unique flows (lifetime count)
+  - Inbound traffic (bytes + packets)
+  - Outbound traffic (bytes + packets)
+  - Traffic rate (bytes/s in and out)
+  - Top source IPs (top 5 per 5s window)
+  - Top destination IPs (top 5 per 5s window)
+  - Top destination ports (top 5 per 5s window)
+  - Connection frequency (how many times each dst IP:port was connected to)
+
+===============================================================================
+1. PROBLEMS SOLVED
+===============================================================================
+
+• Problem 1: net_monitor.c only tracked tcp_v4_connect (outbound TCP connects)
+  - Issue: No packet counts, byte counts, source IP/port, UDP, inbound traffic,
+    flow aggregation, or top-N stats existed at all.
+  - Solution: Added two new eBPF tracepoint probes:
+      trace_pkt_tx -> tracepoint:net:net_dev_xmit   (every outbound packet)
+      trace_pkt_rx -> tracepoint:net:netif_receive_skb (every inbound packet)
+    Each probe parses the sk_buff to extract the 5-tuple and byte count, then
+    submits a pkt_event to a new pkt_events perf buffer.
+
+• Problem 2: Compilation error on kernel 6.17 (struct bpf_wq incomplete type)
+  - Issue: Including <linux/tcp.h> triggered a chain:
+    tcp.h -> net/sock.h -> netdevice.h -> ... -> linux/bpf.h
+    linux/bpf.h on kernel 6.17 has forward-declared struct bpf_wq and
+    undefined BPF_LOAD_ACQ / BPF_STORE_REL constants causing 4 compile errors.
+  - Solution: Removed <linux/tcp.h>, <linux/udp.h>, <linux/if_ether.h>,
+    <net/sock.h> from net_monitor.c. These structs are not used directly;
+    parse_skb uses only raw bpf_probe_read_kernel byte reads.
+    IPPROTO_TCP / IPPROTO_UDP come from <uapi/linux/in.h> already in common.h.
+    Only safe headers kept: <linux/skbuff.h> and <linux/ip.h>.
+
+• Problem 3: BPF verifier rejection - "invalid variable-offset read from stack"
+  - Issue: The original parse_skb read 40 bytes into raw[] on the BPF stack,
+    then indexed it with raw[ihl] where ihl is a variable. Kernel 6.17's BPF
+    verifier strictly forbids variable-offset reads from the BPF stack.
+  - Solution: Split into two bpf_probe_read_kernel calls:
+      Phase 1 - Read exactly 20 bytes (fixed IP header) into iph[20] on stack.
+                All field accesses use constant byte offsets (0,2,3,9,12-19).
+      Phase 2 - Read 4 transport-header bytes from kernel memory at
+                data + ihl_bytes. Variable offset into KERNEL MEMORY is always
+                permitted by bpf_probe_read_kernel.
+
+• Problem 4: Double ARGV= printed in NET_TCP events
+  - Issue: print_net_event() printed both raw cmdline and trimmed argv_display
+    in sequence, so the line showed ARGV= twice.
+  - Solution: Changed to prefer argv_display if available, else fall back to
+    raw cmdline (elif logic). Now ARGV= appears exactly once.
+
+===============================================================================
+2. UPDATED FILES AND RATIONALE
+===============================================================================
+
+1. bpf/common.h
+   - Added: struct pkt_event { ts_ns, saddr, daddr, sport, dport, proto,
+     dir (0=TX / 1=RX), _pad[2], pkt_len }
+   - Added: BPF_PERF_OUTPUT(pkt_events) - new perf channel for packet events.
+   - Rationale: Provides kernel-side data structure for per-packet telemetry.
+
+2. bpf/net_monitor.c
+   - Rewrote entirely. Now contains 3 probes:
+       trace_tcp_connect - kprobe:tcp_v4_connect (unchanged behaviour)
+       trace_pkt_tx      - TRACEPOINT_PROBE(net, net_dev_xmit)
+       trace_pkt_rx      - TRACEPOINT_PROBE(net, netif_receive_skb)
+   - Added parse_skb() helper using two-phase bpf_probe_read_kernel strategy
+     to satisfy kernel 6.17 BPF verifier constraints.
+   - Removed problematic kernel headers to fix compile error on kernel 6.17.
+   - Rationale: Captures every TCP/UDP packet with full 5-tuple + byte count
+     at the kernel net-device layer for both inbound and outbound traffic.
+
+3. src/monitor.py
+   - Added: import time, from collections import Counter, defaultdict
+   - Added: PktEvent ctypes struct mirroring struct pkt_event in common.h.
+   - Added: NetTelemetry class - thread-safe aggregator with:
+       pkts_in / pkts_out / bytes_in / bytes_out counters
+       _flows dict (5-tuple -> _FlowStats, pruned after 60s idle)
+       _unique_flows set (lifetime)
+       src_ip_ctr, dst_ip_ctr, dst_port_ctr (Counter objects)
+       _conn_freq Counter (populated from NET_TCP connect events)
+       snapshot() returns window stats and resets counters
+   - Added: _flow_stats_reporter() background thread - every 5 seconds
+     calls snapshot() and prints a formatted telemetry table with all metrics
+     and hostname annotations from the DNS cache.
+   - Added: print_pkt_event() perf buffer callback feeding NetTelemetry.
+   - Added: Tracepoint attachments for net:net_dev_xmit and
+     net:netif_receive_skb with graceful fallback on failure.
+   - Added: pkt_events perf buffer registration (page_cnt=256).
+   - Added: _net_telemetry singleton init + reporter thread start.
+   - Fixed: Double ARGV= bug in print_net_event().
+   - Fixed: record_connect() called in print_net_event() so TCP connect
+     frequency is tracked in the telemetry aggregator.
+   - Rationale: Full user-space aggregation and reporting of packet-level
+     network telemetry without breaking any existing event handlers.
+
+===============================================================================
+3. KERNEL COMPATIBILITY NOTES
+===============================================================================
+- Tested on: Linux 6.17.0-19-generic (Ubuntu)
+- BPF verifier rule (6.14+): No variable-offset reads from BPF stack.
+- Header rule (6.17): Do not include net/sock.h or linux/tcp.h in BPF
+  programs - they pull in linux/bpf.h which has broken forward declarations.
+- Tracepoints net:net_dev_xmit and net:netif_receive_skb are standard on all
+  kernels 4.9+. Attachment failures are caught and reported as warnings;
+  other monitors (EXEC/FORK/EXIT/OPEN/NET_TCP) continue working normally.
+
+===============================================================================
+4. MISC
+===============================================================================
+- Deleted src/index.html (wget test artifact from example.com download test).
