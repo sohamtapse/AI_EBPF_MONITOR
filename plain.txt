@@ -1,0 +1,82 @@
+
+
+STEP 1 - Enrich the event struct (bpf/exec_monitor.c)
+  - Add filename capture to trace_open: read the `filename` arg via
+    bpf_probe_read_user_str() into a fixed-size buf field, not just comm.
+  - Add argv capture to trace_exec: read the exec args from
+    task->mm->arg_start/arg_end and copy the first N bytes.
+  - Add network events: new kprobes on tcp_connect and tcp_v4_connect
+    (or sys_enter_connect via tracepoint) capturing pid, comm, dest ip,
+    dest port. This is required if you ever want to detect reverse shells.
+  - Add cgroup id: call bpf_get_current_cgroup_id() in every trace_* fn
+    and add u64 cgroup_id to struct event.
+
+STEP 2 - Container identity resolution (new file: src/container_map.py)
+  - On startup and periodically, walk /sys/fs/cgroup and build a map of
+    cgroup_id -> docker container_id (docker inspect or cgroup path parse).
+  - In monitor.py, join every incoming event with this map before
+    printing/storing so each event knows which container (or "host")
+    it came from.
+
+STEP 3 - Replace print statements with a JSON event pipeline
+  - In monitor.py, change print_process_event / print_key_event to build
+    a dict: {ts, type, pid, ppid, comm, container_id, extra_fields}
+  - Write each event as one JSON line to a local file OR push to SQLite
+    (sqlite3 stdlib is fine, no new dependency).
+  - Keep a rolling window (e.g. last 50 events) per pid/container in
+    memory - this window is what you'll hand to the LLM, not single
+    events, since single events carry almost no signal.
+
+STEP 4 - Decide the exact LLM integration pattern (new file: src/llm_triage.py)
+  - Do NOT send every event to the LLM - you will burn cost and it will
+    be too slow to be "real-time." Instead:
+    a) Cheap local filter first (a short Python function): flag windows
+       that contain suspicious markers, e.g. exec of nc/bash/python from
+       a webserver process, writes to /etc/passwd, listen on unusual port,
+       high-frequency file writes (ransomware pattern), process spawned
+       from /tmp.
+    b) Only flagged windows get sent to the LLM as structured JSON in
+       the prompt, asking for: threat_score (0-100), category, and a
+       one-paragraph human-readable explanation.
+    c) Log LLM latency and token count for every call - you need this
+       for your "overhead" section in the paper.
+
+STEP 5 - Alerting output
+  - Print/store LLM verdicts alongside the raw event window.
+  - Optional: simple stdout table or a one-page Flask/FastAPI page
+    listing recent alerts sorted by threat_score. Doesn't need to be
+    fancy - this satisfies the "Dashboard" box on your pitch slide.
+
+STEP 6 - Build a labeled test set (new folder: tests/attack_scenarios/)
+  - Write small shell scripts that reproduce: reverse shell (bash -i
+    >& /dev/tcp/...), privilege escalation via SUID binary, a fake
+    cryptominer (busy loop process named xmrig), mass file write/rename
+    (ransomware simulation on a throwaway dir), a benign baseline
+    (normal package install, web server serving requests).
+  - Run each scenario with your monitor active, record whether it was
+    flagged, false positive rate on the benign run, and time-to-detect.
+  - This table IS your Results section - without it you have a demo,
+    not a paper.
+
+STEP 7 - Baseline comparison
+  - Install Falco with default rules, run the same attack scenarios,
+    compare detection + false positive rate against your pipeline.
+  - Report where you match, where you lose, and where the LLM layer
+    catches something Falco's static rules miss (this is your actual
+    novelty claim - don't skip it even if the result is mixed).
+
+STEP 8 - Overhead measurement
+  - Measure CPU/mem of the eBPF probes alone (bpftool prog show / perf)
+    under a stress workload (e.g. sysbench or a simple fork bomb-lite).
+  - Measure end-to-end latency: event capture -> JSON write -> LLM
+    verdict, at p50/p95.
+  - Report both. Every eBPF security paper you'll cite reports this -
+    reviewers expect it.
+
+WRITE-UP ORDER (paper sections, in the order you can actually fill them in):
+  1. Related Work        - use the IEEE list above, done now
+  2. System Architecture - done once Steps 1-5 are built
+  3. Threat Model         - write this alongside Step 6's scenario list
+  4. Evaluation           - Steps 6 + 7 + 8 results tables
+  5. Discussion/Limitations - be honest about LLM latency/cost tradeoffs
+  6. Abstract/Intro       - write these LAST, once you know your real numbers

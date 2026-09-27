@@ -15,6 +15,11 @@ from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
+# ─── Step 2 + 3 pipeline ─────────────────────────────────────────
+import container_map   # cgroup_id → container_id resolution
+import event_store     # canonical dict + SQLite + rolling windows
+# ─────────────────────────────────────────────────────────────────
+
 
 # ─────────────────────────────────────────
 #  PATH SETUP
@@ -65,6 +70,16 @@ bpf_text = assemble_bpf()
 print("[*] Compiling BPF program…")
 b = BPF(text=bpf_text)
 print("[*] BPF program loaded\n")
+
+# ── Step 2: start container identity resolution ───────────────────
+container_map.start()
+print("[+] Container map started (cgroup_id → container_id)")
+
+# ── Step 3: open / create SQLite event store ──────────────────────
+# Touch the DB connection now so the schema is created before events
+# start flowing.  DB path: <repo_root>/events.db
+event_store._get_conn()
+print(f"[+] Event store ready → {event_store.DB_PATH}")
 
 
 # ─────────────────────────────────────────
@@ -851,22 +866,29 @@ def print_process_event(cpu, data, size):
     comm  = ev.comm.decode(errors="replace").rstrip("\x00")
     color = C.get(etype, "")
 
+    # ── Step 2: resolve container identity ───────────────────────
+    container_id = container_map.get_container(ev.cgroup_id)
+
     ppid_str = f"PPID={ev.ppid:<6}" if ev.ppid != 0 else " " * 11
+
+    # Container label: show only when inside a container
+    ctr_label = f" CTR={container_id}" if container_id != "host" else ""
 
     line = (
         f"{C['DIM']}{timestamp()}{C['RESET']} "
         f"{color}{C['BOLD']}[{etype:<7}]{C['RESET']} "
         f"PID={ev.pid:<6} {ppid_str} "
-        f"{C['CGRAY']}{fmt_cgroup(ev.cgroup_id)}{C['RESET']} "
+        f"{C['CGRAY']}{fmt_cgroup(ev.cgroup_id)}{ctr_label}{C['RESET']} "
         f"COMM={comm}"
     )
 
-    # Append enriched fields where present
+    # Decode enriched fields
+    argv  = ""
+    fname = ""
     if etype == "EXEC":
         argv = decode_argv(bytes(ev.argv))
         if argv:
             line += f"  ARGV={argv!r}"
-
     elif etype == "OPEN":
         fname = decode_filename(bytes(ev.filename))
         if fname:
@@ -874,11 +896,27 @@ def print_process_event(cpu, data, size):
 
     print(line)
 
+    # ── Step 3: build dict, persist to SQLite, push to window ────
+    event = event_store.build_process_event(
+        ev_type      = etype,
+        pid          = ev.pid,
+        ppid         = ev.ppid,
+        comm         = comm,
+        container_id = container_id,
+        cgroup_id    = ev.cgroup_id,
+        filename     = fname,
+        argv         = argv,
+    )
+    event_store.persist(event)
+
 
 def print_net_event(cpu, data, size):
     """Handle events from the `net_events` perf buffer (NET_TCP)."""
     ev   = ctypes.cast(data, ctypes.POINTER(NetEvent)).contents
     comm = ev.comm.decode(errors="replace").rstrip("\x00")
+
+    # ── Step 2: resolve container identity ───────────────────────
+    container_id = container_map.get_container(ev.cgroup_id)
 
     # Convert 32-bit host-byte-order int → dotted quad
     try:
@@ -916,39 +954,31 @@ def print_net_event(cpu, data, size):
     # ─────────────────────────────────────────────────────────────────
 
     # ── Smart ARGV trimming ──────────────────────────────────────────
-    # Full Chrome/Electron/utility cmdlines carry hundreds of flags that
-    # add no value once we have HOST=.  Show only what's informative:
-    #
-    #   • URL found in ARGV  → show just the URL token (HOST= already set)
-    #   • subprocess with --type= flag (browser child process)
-    #                        → show only the binary name
-    #   • anything else      → show cmdline, truncated to 120 chars
     argv_display = ""
     if cmdline:
         if url_token:
-            # We already have HOST= from the URL; just echo the URL itself
             argv_display = url_token
         elif "--type=" in cmdline or "--utility-sub-type=" in cmdline:
-            # Browser/Electron child process — binary name only
             binary = cmdline.split()[0] if cmdline else ""
             argv_display = f"{binary} [+flags]"
         else:
-            # Generic process — truncate long lines
             argv_display = cmdline if len(cmdline) <= 120 else cmdline[:117] + "…"
     # ─────────────────────────────────────────────────────────────────
+
+    # Container label
+    ctr_label = f" CTR={container_id}" if container_id != "host" else ""
 
     line = (
         f"{C['DIM']}{timestamp()}{C['RESET']} "
         f"{C['NET_TCP']}{C['BOLD']}[NET_TCP]{C['RESET']} "
         f"PID={ev.pid:<6} {'':11} "
-        f"{C['CGRAY']}{fmt_cgroup(ev.cgroup_id)}{C['RESET']} "
+        f"{C['CGRAY']}{fmt_cgroup(ev.cgroup_id)}{ctr_label}{C['RESET']} "
         f"COMM={comm:<20} "
         f"DST={daddr_str}:{port_label}"
     )
 
     if hostname:
         line += f"  HOST={hostname}"
-    # Show ARGV only once — prefer the trimmed version if available
     if argv_display:
         line += f"  ARGV={argv_display!r}"
     elif cmdline:
@@ -960,6 +990,19 @@ def print_net_event(cpu, data, size):
         _net_telemetry.record_connect(ev.daddr, ev.dport)
 
     print(line)
+
+    # ── Step 3: build dict, persist to SQLite, push to window ────
+    event = event_store.build_net_event(
+        pid          = ev.pid,
+        comm         = comm,
+        container_id = container_id,
+        cgroup_id    = ev.cgroup_id,
+        dst_ip       = daddr_str,
+        dst_port     = port,
+        hostname     = hostname,
+        argv         = argv_display or cmdline or "",
+    )
+    event_store.persist(event)
 
 
 def print_key_event(cpu, data, size):

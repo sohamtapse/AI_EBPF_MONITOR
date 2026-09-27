@@ -1,0 +1,262 @@
+===============================================================================
+AI-eBPF-MONITOR: CURRENT PROJECT ARCHITECTURE & IMPLEMENTATION DOCUMENT
+===============================================================================
+
+1. SYSTEM OVERVIEW & PURPOSE
+-------------------------------------------------------------------------------
+The AI-eBPF-Monitor is a low-overhead, real-time Linux kernel monitoring and 
+network telemetry system built using eBPF (Extended Berkeley Packet Filter) and 
+BCC (BPF Compiler Collection) with a Python userspace control plane.
+
+Key Capabilities Implemented:
+  • Process Lifecycle Monitoring: EXEC, FORK, EXIT events with PID, PPID, 
+    cgroup context, executable COMM, and full command-line arguments (ARGV).
+  • File Operations Monitoring: OPEN events capturing file paths opened across
+    the filesystem.
+  • TCP Network Outbound Connects: Track outbound TCP connections (NET_TCP) 
+    with destination IP, destination port/service name, process comm, and 
+    associated process command-line context.
+  • Packet & Flow Level Telemetry: Full IPv4 packet capture (TX/RX) via kernel
+    net-device tracepoints. Aggregates live flow tables, traffic rates (B/s), 
+    packet/byte totals, and top N IP/Port statistics.
+  • 3-Layer Hostname Resolution: Real-time domain name mapping for IPv4 addresses
+    via ARGV URL parsing, passive UDP port 53 DNS response sniffing, and 
+    asynchronous reverse DNS fallback worker threads.
+  • Kernel 6.14+ / 6.17 Verifier Compatibility: Solved stack limit (512B) and 
+    verifier variable-offset stack read errors using per-CPU scratch heaps and 
+    two-phase kernel memory reads.
+
+
+2. PROJECT DIRECTORY STRUCTURE
+-------------------------------------------------------------------------------
+ai-ebpf-monitor/
+├── bpf/
+│   ├── common.h         # Shared C structs, constants, perf buffer declarations,
+│   │                    # and BPF per-CPU scratch heap.
+│   ├── exec_monitor.c   # eBPF kprobes for process lifecycle (EXEC, FORK, EXIT).
+│   ├── file_monitor.c   # eBPF kprobe for file open events (OPEN).
+│   ├── net_monitor.c    # eBPF kprobe for TCP connects & tracepoints for TX/RX 
+│   │                    # packet telemetry.
+│   └── key_monitor.c    # eBPF kprobe for TTY keystrokes (currently disabled).
+├── src/
+│   └── monitor.py       # Python loader, BCC compilation, ctypes struct definitions,
+│                        # 3-layer DNS resolution, telemetry aggregator, and CLI output.
+├── what_change.txt      # Project changelog and development history.
+└── architecture.txt     # System architecture & implementation reference (this file).
+
+
+3. KERNEL-SPACE ARCHITECTURE (eBPF C PROBES)
+-------------------------------------------------------------------------------
+The kernel space consists of C BPF programs prepended by `common.h`.
+
+A. Shared Memory & Data Structures (`bpf/common.h`):
+   - `struct event` (560 bytes):
+     Carries EXEC, FORK, EXIT, and OPEN events.
+     Fields: `pid` (u32), `ppid` (u32), `cgroup_id` (u64), `comm` (16B), 
+     `type` (16B), `filename` (256B), `argv` (256B).
+   - `struct net_event` (40 bytes):
+     Emitted on `tcp_v4_connect`.
+     Fields: `cgroup_id` (u64, placed first to avoid compiler padding), `pid` (u32),
+     `daddr` (u32, host-byte-order IPv4), `dport` (u16, host-byte-order port),
+     `_pad` (2B explicit pad), `comm` (16B), `type` (16B).
+   - `struct pkt_event` (32 bytes):
+     Emitted per IPv4 packet on TX/RX tracepoints.
+     Fields: `ts_ns` (u64 nanosecond timestamp), `saddr` (u32), `daddr` (u32),
+     `sport` (u16), `dport` (u16), `proto` (u8: TCP=6, UDP=17), `dir` (u8: 0=TX, 1=RX),
+     `_pad` (2B), `pkt_len` (u32 total IP length).
+   - `BPF_PERCPU_ARRAY(event_heap, struct event, 1)`:
+     Because `struct event` exceeds the 512-byte BPF stack limit, probes lookup a 
+     per-CPU scratch array buffer pointer and zero it with `__builtin_memset` 
+     before filling data.
+   - Perf Buffers declared: `events`, `net_events`, `pkt_events`, `key_events`.
+
+B. Process Lifecycle Probes (`bpf/exec_monitor.c`):
+   - `trace_exec`: Kprobe on `bprm_execve` / `do_execveat_common`. Extracts PID,
+     parent PID (PPID via `task->real_parent->tgid`), cgroup ID, COMM. Reads ARGV 
+     directly from user memory (`task->mm->arg_start` to `arg_end`) using 
+     `bpf_probe_read_user()`.
+   - `trace_fork`: Kprobe on `kernel_clone` / `_do_fork` / `do_fork`. Extracts PID, PPID,
+     cgroup ID, COMM.
+   - `trace_exit`: Kprobe on `do_exit`. Captures process termination events.
+
+C. File Monitor Probe (`bpf/file_monitor.c`):
+   - `trace_open`: Kprobe on `do_sys_openat2` / `do_sys_open`. Extracts target 
+     filename from user-space address pointer in `PT_REGS_PARM2(ctx)` via 
+     `bpf_probe_read_user_str()`.
+
+D. Network & Packet Telemetry Probes (`bpf/net_monitor.c`):
+   - `trace_tcp_connect`: Kprobe on `tcp_v4_connect`. Intercepts IPv4 `sockaddr_in` 
+     from `PT_REGS_PARM2(ctx)` and submits `struct net_event`.
+   - `trace_pkt_tx`: Tracepoint probe `net:net_dev_xmit` (all outbound packets).
+   - `trace_pkt_rx`: Tracepoint probe `net:netif_receive_skb` (all inbound packets).
+   - `parse_skb` (Two-Phase Kernel Verifier Strategy):
+     To satisfy Linux 6.14+ BPF verifiers that reject variable-offset reads from stack:
+     - Phase 1: Read a fixed 20-byte IP header into a stack array (`iph[20]`). 
+       Verify IP version == 4, check total length, protocol (TCP/UDP), and IPv4 addresses.
+     - Phase 2: Read 4 transport-header bytes (`sport`, `dport`) from kernel 
+       memory at variable offset `data + ihl_bytes`. Variable offsets into kernel 
+       memory are allowed by `bpf_probe_read_kernel`.
+
+E. Keystroke Monitor Probe (`bpf/key_monitor.c`):
+   - `trace_keys`: Kprobe on `tty_audit_add_data`. Captures TTY keystrokes typed by 
+     interactive users. Note: Excluded temporarily from python loader due to noise.
+
+
+4. USER-SPACE ARCHITECTURE (PYTHON / BCC)
+-------------------------------------------------------------------------------
+The Python userspace application (`src/monitor.py`) manages the lifecycle of the eBPF 
+probes, processes telemetry, and renders output.
+
+A. BPF Assembly & Dynamic Symbol Attachment:
+   - Concatenates `common.h` + C files into a single text block passed to `BCC(text=...)`.
+   - Scans `/proc/kallsyms` via `symbol_exists()` and `find_symbol()` to dynamically 
+     select kernel probe function names based on running kernel version.
+
+B. Ctypes Struct Mapping:
+   - Python ctypes classes (`Event`, `NetEvent`, `PktEvent`, `KeyEvent`) mirror 
+     kernel struct memory layout 1-to-1 (including explicit 64-bit alignment and padding).
+
+C. 3-Layer Hostname Resolution Engine:
+   - Layer 1 (Direct ARGV URL Parsing): Synchronous regex/urlparse extraction of hostnames 
+     from process arguments (e.g. `curl https://domain.com`).
+   - Layer 2 (Passive DNS Sniffer): Background thread running a raw UDP socket 
+     (`AF_INET`, `SOCK_RAW`, `IPPROTO_UDP`). Listens on port 53 DNS responses, parses A-records, 
+     and populates `_IP_HOST` cache in real-time.
+   - Layer 3 (Async Reverse DNS): `ThreadPoolExecutor(max_workers=6)` executing 
+     `socket.gethostbyaddr(ip)` as a fallback for uncached IP addresses.
+
+D. Telemetry Aggregator (`NetTelemetry` & `_flow_stats_reporter`):
+   - Maintains thread-safe counters: `pkts_in`, `pkts_out`, `bytes_in`, `bytes_out`,
+     live flow table (5-tuple `(saddr, daddr, sport, dport, proto)` -> `_FlowStats`),
+     lifetime unique flows, and top 5 counters (`src_ip`, `dst_ip`, `dst_port`, `conn_freq`).
+   - Automatic Pruning: Stale flows with no packet activity for >60 seconds are purged.
+   - Telemetry Reporter Daemon: Fires every 5 seconds, calculates bandwidth rates (B/s),
+     takes window snapshots, and formats clean CLI tables.
+
+E. Event Display & Filtering:
+   - `print_process_event`: Handles `events` ring buffer (EXEC, FORK, EXIT, OPEN).
+   - `print_net_event`: Formats NET_TCP events with resolved HOST and trimmed ARGV 
+     (truncating Chrome/Electron child process flags and long strings).
+   - `is_noise_key` & `decode_keystrokes`: Filters non-interactive processes and 
+     translates ANSI escape codes (arrows, Home/End, Backspace, Ctrl shortcuts).
+
+
+5. MERMAID ARCHITECTURE DIAGRAMS
+-------------------------------------------------------------------------------
+
+### A. High-Level System Architecture Diagram
+
+```mermaid
+flowchart TD
+    subgraph KernelSpace["Linux Kernel Space (eBPF Probes)"]
+        subgraph Probes["Probe Handlers"]
+            ExecProbe["trace_exec / trace_fork / trace_exit<br/>(kprobe: bprm_execve / kernel_clone / do_exit)"]
+            OpenProbe["trace_open<br/>(kprobe: do_sys_openat2)"]
+            TcpProbe["trace_tcp_connect<br/>(kprobe: tcp_v4_connect)"]
+            TxProbe["trace_pkt_tx<br/>(tracepoint: net:net_dev_xmit)"]
+            RxProbe["trace_pkt_rx<br/>(tracepoint: net:netif_receive_skb)"]
+        end
+
+        subgraph BpfStorage["BPF Scratch Memory & Perf Ring Buffers"]
+            Heap["BPF_PERCPU_ARRAY<br/>(event_heap: 560B scratch)"]
+            EventsBuf["BPF_PERF_OUTPUT<br/>(events: EXEC, FORK, EXIT, OPEN)"]
+            NetEventsBuf["BPF_PERF_OUTPUT<br/>(net_events: NET_TCP)"]
+            PktEventsBuf["BPF_PERF_OUTPUT<br/>(pkt_events: TX/RX Packet 5-Tuples)"]
+        end
+
+        ExecProbe -->|Uses Scratch| Heap
+        OpenProbe -->|Uses Scratch| Heap
+        ExecProbe -->|Submit| EventsBuf
+        OpenProbe -->|Submit| EventsBuf
+        TcpProbe -->|Submit| NetEventsBuf
+        TxProbe -->|Submit| PktEventsBuf
+        RxProbe -->|Submit| PktEventsBuf
+    end
+
+    subgraph UserSpace["Python Userspace (BCC Control Plane)"]
+        Loader["BPF Loader & Concatenator<br/>(assemble_bpf / BCC)"]
+        SymbolResolver["Dynamic Symbol Resolver<br/>(/proc/kallsyms check)"]
+        
+        subgraph RingBufferPollers["Perf Ring Buffer Readers"]
+            ProcHandler["print_process_event()<br/>(EXEC, FORK, EXIT, OPEN)"]
+            NetHandler["print_net_event()<br/>(NET_TCP Outbound Connects)"]
+            PktHandler["print_pkt_event()<br/>(Packet Telemetry Callback)"]
+        end
+
+        subgraph DNSResolution["3-Layer Hostname Resolution Engine"]
+            L1["Layer 1: Direct ARGV URL Parser"]
+            L2["Layer 2: Passive DNS Sniffer<br/>(Raw Socket UDP Port 53)"]
+            L3["Layer 3: Async Reverse DNS Pool<br/>(ThreadPoolExecutor)"]
+            Cache[("_IP_HOST Thread-Safe Cache")]
+        end
+
+        subgraph TelemetryEngine["Network Telemetry Aggregator"]
+            NetTelem["NetTelemetry Class<br/>(Flow Table, Counters, Top-5 IPs/Ports)"]
+            TelemReporter["_flow_stats_reporter Daemon<br/>(5-Second Snapshot & Table Renderer)"]
+        end
+
+        Loader --> SymbolResolver
+        EventsBuf -->|Poll| ProcHandler
+        NetEventsBuf -->|Poll| NetHandler
+        PktEventsBuf -->|Poll| PktHandler
+
+        PktHandler -->|Record Packet| NetTelem
+        NetHandler -->|Record Connect| NetTelem
+
+        NetHandler --> L1
+        NetHandler --> Cache
+        L1 --> Cache
+        L2 -->|Update Hostname| Cache
+        L3 -->|Update Hostname| Cache
+        Cache -.->|Supply Hostname| NetHandler
+        Cache -.->|Annotate Top IPs| TelemReporter
+
+        NetTelem -->|Snapshot Every 5s| TelemReporter
+    end
+
+    TelemReporter --> ConsoleOutput["CLI Terminal Output<br/>(Process Logs & Telemetry Cards)"]
+    ProcHandler --> ConsoleOutput
+    NetHandler --> ConsoleOutput
+```
+
+### B. Network Packet & Hostname Resolution Dataflow Diagram
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Kernel as Linux Kernel (sk_buff / Sockets)
+    participant BPF as eBPF Probes (net_monitor.c)
+    participant Perf as BCC Perf Buffers
+    participant PyNet as Python Net Handler & Telemetry
+    participant DNS as DNS Sniffer / rDNS Pool
+    participant Console as Terminal Output
+
+    %% DNS Sniffing Loop
+    Kernel->>DNS: UDP Port 53 DNS Response Packet
+    DNS->>DNS: Parse A-record payload
+    DNS->>DNS: Update _IP_HOST[ip] = hostname
+
+    %% TCP Connection
+    Kernel->>BPF: tcp_v4_connect(sockaddr_in)
+    BPF->>Perf: Submit struct net_event (daddr, dport, pid, comm)
+    Perf->>PyNet: print_net_event()
+    PyNet->>PyNet: Extract /proc/pid/cmdline
+    PyNet->>DNS: Resolve hostname (L1 ARGV -> L2 Cache -> L3 Async rDNS)
+    PyNet->>Console: Print [NET_TCP] PID COMM DST HOST=domain ARGV=cmd
+
+    %% Packet Telemetry Loop
+    Kernel->>BPF: net_dev_xmit / netif_receive_skb
+    BPF->>BPF: Two-Phase sk_buff Parse (IP Header + Transport Ports)
+    BPF->>Perf: Submit struct pkt_event (5-tuple, len, dir)
+    Perf->>PyNet: print_pkt_event()
+    PyNet->>PyNet: NetTelemetry.record(PktEvent)
+    
+    %% Periodic Snapshot
+    Note over PyNet,Console: Every 5 Seconds (Telemetry Daemon)
+    PyNet->>PyNet: NetTelemetry.snapshot() & Prune >60s Stale Flows
+    PyNet->>Console: Render Network Telemetry Summary Table (Rates, Flows, Top IPs/Ports)
+```
+
+===============================================================================
+END OF ARCHITECTURE DOCUMENT
+===============================================================================

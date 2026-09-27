@@ -170,3 +170,90 @@ Metrics now collected:
 4. MISC
 ===============================================================================
 - Deleted src/index.html (wget test artifact from example.com download test).
+
+===============================================================================
+Date: 2026-09-27
+Title: Step 2 — Container Identity Resolution + Step 3 — JSON Event Pipeline
+===============================================================================
+
+GOAL: Every BPF event now knows which Docker container (or "host") it came
+from, is stored in a SQLite database as a structured JSON row, and is kept in
+a per-pid rolling window ready for LLM triage.
+
+===============================================================================
+1. NEW FILES
+===============================================================================
+
+1. src/container_map.py  (Step 2)
+   - Walks /sys/fs/cgroup recursively.
+   - Finds 64-hex-char Docker/containerd container IDs embedded in cgroup paths.
+   - Reads <cgroup_dir>/cgroup.id (cgroupv2) to get the exact integer that
+     bpf_get_current_cgroup_id() returns in the kernel; falls back to directory
+     inode for cgroupv1 mounts.
+   - Builds a live dict:  cgroup_id (int)  ->  container short-ID (12 hex chars)
+   - Background daemon thread refreshes the map every 5 seconds so newly
+     started containers are picked up without restarting the monitor.
+   - One synchronous scan runs on start() before the first BPF event arrives.
+   - Public API:
+       start()                        -- starts refresh thread (idempotent)
+       get_container(cgroup_id) -> str  -- "host" or "abc123def456"
+       snapshot()   -> dict           -- copy of current map
+
+2. src/event_store.py  (Step 3)
+   - build_process_event() / build_net_event()
+       Build canonical Python dicts with fields:
+       ts, ts_epoch, event_type, pid, ppid, comm, container_id, cgroup_id,
+       filename, argv, dst_ip, dst_port, hostname, extra (JSON blob).
+   - persist(event)
+       Writes one row to SQLite (events.db at repo root) using WAL mode for
+       concurrent readers; also pushes the event onto the per-pid rolling window.
+   - Rolling windows: deque(maxlen=50) per pid in memory.
+       get_window(pid)       -> list of last 50 event dicts (oldest first)
+       get_all_windows()     -> dict[pid -> list]  (snapshot for LLM triage)
+   - recent_events(n, event_type=None) -> list   (query helper for dashboard)
+   - SQLite schema (events table):
+       id, ts, ts_epoch, event_type, pid, ppid, comm, container_id,
+       cgroup_id, filename, argv, dst_ip, dst_port, hostname, extra
+     Indexes on: pid, ts_epoch, event_type.
+
+===============================================================================
+2. UPDATED FILES
+===============================================================================
+
+1. src/monitor.py
+   - Added imports: container_map, event_store at the top.
+   - On startup: container_map.start() and event_store._get_conn() called
+     after BPF loads so schema is created before events flow.
+   - Startup banner now prints:
+       [+] Container map started (cgroup_id -> container_id)
+       [+] Event store ready -> <path>/events.db
+   - print_process_event() updated:
+       a. Calls container_map.get_container(ev.cgroup_id) to resolve container.
+       b. Appends "CTR=<short-id>" to terminal line when inside a container.
+       c. Calls event_store.build_process_event() then event_store.persist().
+   - print_net_event() updated:
+       a. Calls container_map.get_container(ev.cgroup_id).
+       b. Appends "CTR=<short-id>" to terminal line when inside a container.
+       c. Calls event_store.build_net_event() then event_store.persist().
+   - Terminal colored output preserved exactly — no visible regression on host.
+
+===============================================================================
+3. DATABASE
+===============================================================================
+- events.db  : SQLite main file — all event rows.
+- events.db-wal : WAL journal — pending writes (auto-checkpointed).
+- events.db-shm : Shared memory index for concurrent readers.
+  All three files are auto-managed by SQLite; events.db-wal and events.db-shm
+  are merged back into events.db when the monitor exits cleanly.
+- events.db and WAL side-files are git-ignored (added to .gitignore).
+
+===============================================================================
+4. WHAT IS NEXT
+===============================================================================
+- Step 4: src/llm_triage.py
+    Cheap local filter on rolling windows -> LLM call for flagged windows ->
+    threat_score (0-100), category, explanation. Log latency + token count.
+- Step 5: Flask dashboard listing recent alerts sorted by threat_score.
+- Step 6: tests/attack_scenarios/ shell scripts + detection results table.
+- Step 7: Falco baseline comparison.
+- Step 8: Overhead measurement (CPU/mem, p50/p95 latency).
