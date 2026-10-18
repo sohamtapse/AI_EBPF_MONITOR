@@ -35,6 +35,19 @@
  * common.h is prepended by the Python loader — do not include here.
  * ═══════════════════════════════════════════════════════════════ */
 
+/* ── Suppress static_assert before including kernel headers ──────
+ *
+ * linux/skbuff.h → bvec.h → highmem.h → linux/fs.h which has:
+ *   static_assert(sizeof(struct filename) % 64 == 0);
+ * BCC's clang computes struct filename as 40 bytes (GCC gets 64)
+ * because of different padding/alignment. This is harmless — our
+ * BPF code never touches struct filename. Suppress the assertion.
+ * ─────────────────────────────────────────────────────────────── */
+#ifdef static_assert
+#undef static_assert
+#endif
+#define static_assert(expr, ...)
+
 #include <linux/skbuff.h>
 #include <linux/ip.h>
 

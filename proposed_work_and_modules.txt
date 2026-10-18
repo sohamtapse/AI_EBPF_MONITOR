@@ -1,0 +1,696 @@
+===============================================================================
+7) PROPOSED WORK & SYSTEM ARCHITECTURE
+===============================================================================
+
+7.1  Problem Statement
+-------------------------------------------------------------------------------
+Existing Linux security monitoring tools rely on static rule-based detection
+(e.g., Falco, OSSEC, auditd). These systems use predefined signatures and
+fail to detect novel attack patterns, zero-day exploits, or sophisticated
+multi-stage intrusions that do not match any known rule. Additionally, many
+solutions operate in user-space with significant system call overhead, high
+CPU usage, and limited kernel visibility.
+
+The proposed system addresses these gaps by building a low-overhead,
+real-time kernel-level monitoring system using eBPF (Extended Berkeley
+Packet Filter) combined with an AI/LLM-based threat analysis pipeline.
+
+
+7.2  Proposed Approach
+-------------------------------------------------------------------------------
+The system is designed as a two-layer architecture:
+
+Layer 1 — Kernel-Level Data Collection (eBPF):
+    eBPF programs are compiled and injected into the Linux kernel at runtime
+    using the BCC (BPF Compiler Collection) framework. These programs attach
+    to kernel functions via kprobes and tracepoints to intercept:
+      • Process lifecycle events (exec, fork, exit)
+      • File system operations (open)
+      • Network TCP connections (outbound connect)
+      • Per-packet network telemetry (every inbound/outbound IPv4 packet)
+      • TTY keystroke input (for interactive session monitoring)
+
+    Data is passed from kernel-space to user-space through BPF perf ring
+    buffers — a zero-copy, lock-free shared memory mechanism that avoids
+    the overhead of traditional system call interception.
+
+Layer 2 — User-Space Analysis & Intelligence (Python):
+    A Python control plane receives kernel events, enriches them with:
+      • Container identity (cgroup_id → Docker container short-ID)
+      • 3-layer hostname resolution (ARGV parsing, passive DNS sniffing,
+        async reverse DNS)
+      • Network flow aggregation and telemetry statistics
+    Events are persisted to a local SQLite database and maintained in
+    rolling per-PID windows for contextual analysis.
+
+    The architecture is designed to feed these rolling windows into an
+    LLM-based triage engine that scores behavioral anomalies — detecting
+    threats that static rules would miss.
+
+
+7.3  System Architecture Overview
+-------------------------------------------------------------------------------
+
+The architecture has four distinct layers connected by well-defined
+interfaces:
+
+ ┌──────────────────────────────────────────────────────────────────────┐
+ │                     LINUX KERNEL SPACE                              │
+ │                                                                      │
+ │  ┌─────────────────┐  ┌─────────────────┐  ┌──────────────────────┐ │
+ │  │  exec_monitor.c │  │  file_monitor.c │  │   net_monitor.c      │ │
+ │  │  trace_exec     │  │  trace_open     │  │   trace_tcp_connect  │ │
+ │  │  trace_fork     │  │                 │  │   trace_pkt_tx       │ │
+ │  │  trace_exit     │  │                 │  │   trace_pkt_rx       │ │
+ │  └───────┬─────────┘  └───────┬─────────┘  └───────┬──────────────┘ │
+ │          │                    │                     │                │
+ │          │     BPF_PERCPU_ARRAY (event_heap)        │                │
+ │          │     (560B per-CPU scratch buffer)         │                │
+ │          │                    │                     │                │
+ │  ┌───────▼────────────────────▼─────────────────────▼──────────────┐ │
+ │  │              BPF PERF RING BUFFERS (shared memory)              │ │
+ │  │   events        net_events         pkt_events                   │ │
+ │  │   (EXEC/FORK/   (NET_TCP connect)  (per-packet TX/RX            │ │
+ │  │    EXIT/OPEN)                       5-tuple + bytes)            │ │
+ │  └───────┬────────────────────┬─────────────────────┬──────────────┘ │
+ └──────────┼────────────────────┼─────────────────────┼────────────────┘
+            │  zero-copy poll    │                     │
+ ┌──────────▼────────────────────▼─────────────────────▼────────────────┐
+ │                    PYTHON USER SPACE                                  │
+ │                                                                      │
+ │  ┌──────────────────────────────────────────────────────────────────┐ │
+ │  │  monitor.py — Main Controller (1091 lines)                       │ │
+ │  │                                                                  │ │
+ │  │  • BPF source assembly & compilation (BCC)                       │ │
+ │  │  • Dynamic kernel symbol lookup (/proc/kallsyms)                 │ │
+ │  │  • Perf buffer callbacks                                         │ │
+ │  │  • 3-layer hostname resolution engine                            │ │
+ │  │  • NetTelemetry aggregator (flow table, top-N, rates)            │ │
+ │  │  • Color-coded terminal output                                   │ │
+ │  └──────────┬──────────────────────────┬────────────────────────────┘ │
+ │             │                          │                              │
+ │  ┌──────────▼──────────┐   ┌───────────▼──────────────┐              │
+ │  │  container_map.py   │   │    event_store.py         │              │
+ │  │                     │   │                           │              │
+ │  │  cgroup_id → Docker │   │  SQLite persistence       │              │
+ │  │  container short-ID │   │  Rolling windows (deque)  │              │
+ │  │  (refresh every 5s) │   │  Query API for dashboard  │              │
+ │  └─────────────────────┘   └───────────┬──────────────┘              │
+ │                                        │                              │
+ │                                ┌───────▼──────────┐                   │
+ │                                │   events.db      │                   │
+ │                                │   (SQLite WAL)   │                   │
+ │                                └──────────────────┘                   │
+ └──────────────────────────────────────────────────────────────────────┘
+
+
+7.4  Mermaid Diagram — Complete System Architecture
+-------------------------------------------------------------------------------
+
+(Copy the diagram below into any Mermaid renderer such as mermaid.live,
+VS Code Mermaid extension, or GitHub markdown)
+
+```mermaid
+flowchart TD
+    subgraph KERNEL["Linux Kernel Space (eBPF Probes)"]
+        direction TB
+
+        subgraph PROBES["Kernel Hook Points"]
+            E1["trace_exec<br/>kprobe: bprm_execve"]
+            E2["trace_fork<br/>kprobe: kernel_clone"]
+            E3["trace_exit<br/>kprobe: do_exit"]
+            F1["trace_open<br/>kprobe: do_sys_openat2"]
+            N1["trace_tcp_connect<br/>kprobe: tcp_v4_connect"]
+            N2["trace_pkt_tx<br/>tracepoint: net:net_dev_xmit"]
+            N3["trace_pkt_rx<br/>tracepoint: net:netif_receive_skb"]
+        end
+
+        subgraph SHARED["BPF Shared Memory"]
+            HEAP["BPF_PERCPU_ARRAY<br/>event_heap<br/>560B per-CPU scratch"]
+            PB1["BPF_PERF_OUTPUT<br/>events<br/>EXEC / FORK / EXIT / OPEN"]
+            PB2["BPF_PERF_OUTPUT<br/>net_events<br/>NET_TCP connects"]
+            PB3["BPF_PERF_OUTPUT<br/>pkt_events<br/>Per-packet TX/RX"]
+        end
+
+        E1 & E2 & E3 & F1 -->|lookup scratch| HEAP
+        HEAP -->|submit| PB1
+        N1 -->|submit| PB2
+        N2 & N3 -->|parse_skb + submit| PB3
+    end
+
+    subgraph USERSPACE["Python User Space"]
+        direction TB
+
+        LOADER["monitor.py<br/>BPF Assembler + Compiler<br/>Symbol Resolver + Probe Attacher"]
+
+        subgraph CALLBACKS["Perf Buffer Callbacks"]
+            CB1["print_process_event<br/>EXEC / FORK / EXIT / OPEN"]
+            CB2["print_net_event<br/>NET_TCP connects"]
+            CB3["print_pkt_event<br/>Packet telemetry feeder"]
+        end
+
+        subgraph ENRICH["Enrichment Layer"]
+            CMAP["container_map.py<br/>cgroup_id → Docker ID<br/>walks /sys/fs/cgroup<br/>refreshes every 5s"]
+            DNS["3-Layer Hostname Resolution<br/>L1: ARGV URL parsing<br/>L2: DNS sniffer (port 53)<br/>L3: Async reverse DNS pool"]
+            CACHE[("_IP_HOST Cache<br/>ip → hostname<br/>thread-safe dict")]
+            DNS --> CACHE
+        end
+
+        subgraph TELEMETRY["Network Telemetry Engine"]
+            NT["NetTelemetry Class<br/>packets in/out · bytes in/out<br/>flow table (5-tuple)<br/>top-5 src/dst IPs · ports<br/>connection frequency"]
+            REPORTER["Reporter Daemon Thread<br/>snapshot every 5 seconds<br/>prune stale flows > 60s<br/>print formatted table"]
+            NT -->|snapshot| REPORTER
+        end
+
+        subgraph STORAGE["Persistence Layer"]
+            ES["event_store.py<br/>build canonical event dict<br/>persist to SQLite"]
+            DB[("events.db<br/>SQLite WAL mode<br/>15 columns<br/>indexes: pid, ts, type")]
+            WIN["Rolling Windows<br/>deque per PID<br/>maxlen=50<br/>for LLM triage"]
+            ES --> DB
+            ES --> WIN
+        end
+
+        PB1 -->|poll| CB1
+        PB2 -->|poll| CB2
+        PB3 -->|poll| CB3
+
+        CB1 & CB2 --> CMAP
+        CB2 --> DNS
+        CB3 --> NT
+        CB2 -->|record_connect| NT
+        CB1 & CB2 --> ES
+        CACHE -.->|hostname| CB2
+        CACHE -.->|annotate IPs| REPORTER
+    end
+
+    REPORTER --> TERMINAL["Terminal Output<br/>Color-coded event logs<br/>+ Telemetry summary cards"]
+    CB1 & CB2 --> TERMINAL
+    WIN --> LLM["Future: LLM Triage Engine<br/>Anomaly scoring<br/>Threat classification"]
+```
+
+
+7.5  Mermaid Diagram — Data Flow (Sequence Diagram)
+-------------------------------------------------------------------------------
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant K as Linux Kernel
+    participant BPF as eBPF Probes
+    participant Ring as Perf Ring Buffers
+    participant Py as Python monitor.py
+    participant DNS as DNS Resolution
+    participant Telem as NetTelemetry
+    participant Store as event_store.py
+    participant DB as SQLite events.db
+    participant Term as Terminal Output
+
+    Note over K,BPF: Process Lifecycle Flow
+    K->>BPF: Process calls exec()
+    BPF->>BPF: trace_exec reads PID, PPID, ARGV, cgroup_id
+    BPF->>Ring: perf_submit(struct event) to events buffer
+    Ring->>Py: print_process_event callback
+    Py->>Py: container_map.get_container(cgroup_id)
+    Py->>Store: build_process_event + persist
+    Store->>DB: INSERT INTO events (...)
+    Store->>Store: push to rolling window deque
+    Py->>Term: Print [EXEC] PID COMM ARGV CTR=container
+
+    Note over K,BPF: Network Connection Flow
+    K->>BPF: Process calls tcp_v4_connect
+    BPF->>Ring: perf_submit(struct net_event) to net_events
+    Ring->>Py: print_net_event callback
+    Py->>DNS: Layer 1 — parse URL from /proc/pid/cmdline
+    DNS-->>Py: hostname from ARGV (or empty)
+    Py->>DNS: Layer 2/3 — check _IP_HOST cache or queue rDNS
+    DNS-->>Py: cached hostname (or empty, will resolve async)
+    Py->>Telem: record_connect(daddr, dport)
+    Py->>Store: build_net_event + persist
+    Store->>DB: INSERT INTO events (...)
+    Py->>Term: Print [NET_TCP] PID DST HOST= ARGV=
+
+    Note over K,BPF: Packet Telemetry Flow
+    K->>BPF: Kernel sends/receives IP packet
+    BPF->>BPF: parse_skb — Phase 1: read 20B IP header (constant offsets)
+    BPF->>BPF: parse_skb — Phase 2: read 4B ports (variable offset in kernel mem)
+    BPF->>Ring: perf_submit(struct pkt_event) to pkt_events
+    Ring->>Py: print_pkt_event callback (silent)
+    Py->>Telem: record(PktEvent) — update counters + flow table
+
+    Note over Telem,Term: Every 5 Seconds
+    Telem->>Telem: snapshot() — calc rates, prune stale flows
+    Telem->>Term: Print Network Telemetry summary table
+
+    Note over DNS: Background DNS Sniffer Thread
+    K->>DNS: UDP port 53 response packet
+    DNS->>DNS: Parse A-record payload
+    DNS->>DNS: Update _IP_HOST[ip] = hostname
+```
+
+
+7.6  Mermaid Diagram — eBPF Kernel Probe Architecture
+-------------------------------------------------------------------------------
+
+```mermaid
+flowchart LR
+    subgraph SYSCALLS["Kernel Functions Hooked"]
+        S1["bprm_execve"]
+        S2["kernel_clone"]
+        S3["do_exit"]
+        S4["do_sys_openat2"]
+        S5["tcp_v4_connect"]
+        S6["net_dev_xmit"]
+        S7["netif_receive_skb"]
+    end
+
+    subgraph EBPF["eBPF Probe Programs"]
+        P1["trace_exec<br/>reads: PID, PPID, COMM<br/>ARGV from mm->arg_start<br/>cgroup_id"]
+        P2["trace_fork<br/>reads: PID, PPID, COMM<br/>cgroup_id"]
+        P3["trace_exit<br/>reads: PID, COMM<br/>cgroup_id"]
+        P4["trace_open<br/>reads: PID, COMM<br/>filename from PT_REGS_PARM2<br/>cgroup_id"]
+        P5["trace_tcp_connect<br/>reads: PID, COMM<br/>dst_addr, dst_port<br/>from sockaddr_in"]
+        P6["trace_pkt_tx<br/>reads: sk_buff->data<br/>5-tuple + pkt_len<br/>dir=TX"]
+        P7["trace_pkt_rx<br/>reads: sk_buff->data<br/>5-tuple + pkt_len<br/>dir=RX"]
+    end
+
+    subgraph STRUCTS["C Struct Outputs"]
+        ST1["struct event (560B)<br/>pid, ppid, cgroup_id<br/>comm, type, filename, argv"]
+        ST2["struct net_event (40B)<br/>cgroup_id, pid<br/>daddr, dport, comm"]
+        ST3["struct pkt_event (32B)<br/>ts_ns, saddr, daddr<br/>sport, dport, proto<br/>dir, pkt_len"]
+    end
+
+    S1 --> P1 --> ST1
+    S2 --> P2 --> ST1
+    S3 --> P3 --> ST1
+    S4 --> P4 --> ST1
+    S5 --> P5 --> ST2
+    S6 --> P6 --> ST3
+    S7 --> P7 --> ST3
+```
+
+
+7.7  Technology Stack
+-------------------------------------------------------------------------------
+
+  Component                  Technology / Tool
+  ─────────────────────────  ─────────────────────────────────────────
+  Kernel Instrumentation     eBPF (Extended Berkeley Packet Filter)
+  BPF Compiler Framework     BCC (BPF Compiler Collection) + Clang/LLVM
+  BPF Programs               C (compiled in-memory by BCC at runtime)
+  Kernel Hooks               kprobes (function entry) + tracepoints
+  Kernel ↔ User IPC          BPF perf ring buffers (zero-copy shared memory)
+  User-Space Controller      Python 3.x
+  Binary Struct Mapping      ctypes (Python → C struct exact alignment)
+  Persistence                SQLite (WAL mode, concurrent reads)
+  DNS Resolution             Raw sockets (AF_INET, SOCK_RAW, IPPROTO_UDP)
+  Async I/O                  ThreadPoolExecutor, daemon threads
+  Container Resolution       /sys/fs/cgroup cgroupv2 interface
+  Target OS                  Linux (kernel 4.9+ minimum, tested on 6.17)
+
+
+===============================================================================
+8) PROJECT MODULES AND FEATURES
+===============================================================================
+
+8.1  Module Overview
+-------------------------------------------------------------------------------
+
+The project consists of 8 source files organized across 2 layers:
+
+  MODULE                      LAYER        LANGUAGE    SIZE       PURPOSE
+  ──────────────────────────  ───────────  ──────────  ─────────  ────────────────────────
+  bpf/common.h                Kernel       C           115 lines  Shared structs, perf buffers, scratch heap
+  bpf/exec_monitor.c          Kernel       C           113 lines  Process lifecycle probes (EXEC/FORK/EXIT)
+  bpf/file_monitor.c          Kernel       C            55 lines  File open probe (OPEN)
+  bpf/net_monitor.c           Kernel       C           193 lines  TCP connect + TX/RX packet telemetry
+  bpf/key_monitor.c           Kernel       C            67 lines  TTY keystroke capture (disabled)
+  src/monitor.py              User-space   Python     1091 lines  Main controller, BPF loader, DNS, telemetry, display
+  src/container_map.py        User-space   Python      192 lines  cgroup_id → Docker container ID resolver
+  src/event_store.py          User-space   Python      263 lines  SQLite persistence + rolling windows
+
+  TOTAL                                                2089 lines
+
+
+8.2  Module: bpf/common.h — Shared Definitions
+-------------------------------------------------------------------------------
+Purpose:
+  Central header prepended to all BPF C modules before compilation.
+  Defines the data contract between kernel probes and user-space Python.
+
+Key Components:
+  • struct event (560 bytes):
+      Fields: pid (u32), ppid (u32), cgroup_id (u64), comm (16B),
+      type (16B), filename (256B), argv (256B)
+      Used by: EXEC, FORK, EXIT, OPEN events
+
+  • struct net_event (40 bytes):
+      Fields: cgroup_id (u64 — placed first to avoid padding), pid (u32),
+      daddr (u32), dport (u16), _pad (2B), comm (16B), type (16B)
+      Used by: NET_TCP connect events
+
+  • struct pkt_event (32 bytes):
+      Fields: ts_ns (u64), saddr (u32), daddr (u32), sport (u16),
+      dport (u16), proto (u8), dir (u8), _pad (2B), pkt_len (u32)
+      Used by: Per-packet TX/RX telemetry
+
+  • BPF_PERCPU_ARRAY(event_heap, struct event, 1):
+      Per-CPU scratch buffer to work around the 512-byte BPF stack limit.
+      Each CPU gets its own 560-byte buffer — no locking needed.
+
+  • Perf Ring Buffers:
+      BPF_PERF_OUTPUT(events)       — EXEC/FORK/EXIT/OPEN
+      BPF_PERF_OUTPUT(net_events)   — TCP connect
+      BPF_PERF_OUTPUT(pkt_events)   — Per-packet telemetry
+
+
+8.3  Module: bpf/exec_monitor.c — Process Lifecycle Monitoring
+-------------------------------------------------------------------------------
+Purpose:
+  Monitors every process creation, fork, and termination on the system.
+
+Probes:
+  ┌──────────────┬────────────────────────┬────────────────────────────────┐
+  │ Probe Name   │ Kernel Function Hooked │ What It Captures               │
+  ├──────────────┼────────────────────────┼────────────────────────────────┤
+  │ trace_exec   │ bprm_execve /          │ PID, PPID, cgroup_id, COMM,   │
+  │              │ do_execveat_common     │ full ARGV (256B from           │
+  │              │                        │ task->mm->arg_start via        │
+  │              │                        │ bpf_probe_read_user)           │
+  ├──────────────┼────────────────────────┼────────────────────────────────┤
+  │ trace_fork   │ kernel_clone /         │ PID, PPID, cgroup_id, COMM    │
+  │              │ _do_fork / do_fork     │                                │
+  ├──────────────┼────────────────────────┼────────────────────────────────┤
+  │ trace_exit   │ do_exit                │ PID, cgroup_id, COMM           │
+  └──────────────┴────────────────────────┴────────────────────────────────┘
+
+Features:
+  • Dynamic symbol resolution: monitor.py scans /proc/kallsyms at
+    startup and picks the correct kernel function name based on
+    the running kernel version.
+  • Per-CPU scratch heap: struct event (560B) exceeds the 512B BPF
+    stack limit; event_heap provides a safe alternative.
+  • ARGV capture: Reads the first 256 bytes of the raw argument
+    area from user-space memory, preserving NUL separators between
+    individual arguments.
+
+
+8.4  Module: bpf/file_monitor.c — File System Monitoring
+-------------------------------------------------------------------------------
+Purpose:
+  Captures every file open() syscall across the entire system.
+
+Probes:
+  ┌──────────────┬────────────────────────┬────────────────────────────────┐
+  │ Probe Name   │ Kernel Function Hooked │ What It Captures               │
+  ├──────────────┼────────────────────────┼────────────────────────────────┤
+  │ trace_open   │ do_sys_openat2 /       │ PID, cgroup_id, COMM,         │
+  │              │ do_sys_open            │ filename (256B from            │
+  │              │                        │ PT_REGS_PARM2 via             │
+  │              │                        │ bpf_probe_read_user_str)       │
+  └──────────────┴────────────────────────┴────────────────────────────────┘
+
+Features:
+  • Captures the full file path (up to 256 bytes) of every opened file.
+  • Uses per-CPU scratch heap (same as exec_monitor.c) to avoid
+    the 512B stack limit.
+  • Critical for detecting: malware writing to /tmp, config tampering
+    (/etc/passwd, /etc/shadow), data exfiltration (reading sensitive
+    files).
+
+
+8.5  Module: bpf/net_monitor.c — Network Telemetry
+-------------------------------------------------------------------------------
+Purpose:
+  Monitors all outbound TCP connections and captures per-packet
+  telemetry for every IPv4 TCP/UDP packet on the system.
+
+Probes:
+  ┌───────────────────┬──────────────────────────┬──────────────────────────┐
+  │ Probe Name        │ Kernel Hook              │ What It Captures         │
+  ├───────────────────┼──────────────────────────┼──────────────────────────┤
+  │ trace_tcp_connect │ kprobe: tcp_v4_connect   │ PID, COMM, cgroup_id,   │
+  │                   │                          │ dst IP, dst port         │
+  ├───────────────────┼──────────────────────────┼──────────────────────────┤
+  │ trace_pkt_tx      │ tracepoint:              │ Full 5-tuple:            │
+  │                   │ net:net_dev_xmit         │ src IP, dst IP,          │
+  │                   │ (every outbound packet)  │ src port, dst port,      │
+  │                   │                          │ protocol, packet length  │
+  ├───────────────────┼──────────────────────────┼──────────────────────────┤
+  │ trace_pkt_rx      │ tracepoint:              │ Same 5-tuple as TX       │
+  │                   │ net:netif_receive_skb    │ with dir=RX (inbound)    │
+  │                   │ (every inbound packet)   │                          │
+  └───────────────────┴──────────────────────────┴──────────────────────────┘
+
+Key Technical Feature — Two-Phase sk_buff Parser (parse_skb):
+  Required for kernel 6.14+ where the BPF verifier forbids variable-
+  offset reads from the BPF stack:
+
+  Phase 1: Read fixed 20-byte IP header into iph[20] on the stack.
+            All accesses use constant byte offsets (0, 2, 3, 9, 12-19).
+  Phase 2: Read 4-byte transport header (sport + dport) from kernel
+            memory at (data + ihl_bytes). Variable offset into KERNEL
+            MEMORY is always allowed by bpf_probe_read_kernel.
+
+Metrics Produced (aggregated in user-space):
+  • Packet count (inbound + outbound)
+  • Byte count (inbound + outbound)
+  • Traffic rate (bytes/second)
+  • Active flows (live 5-tuple flow table, pruned after 60s idle)
+  • Unique flows (lifetime count)
+  • TCP flow count / UDP flow count
+  • Top 5 source IPs
+  • Top 5 destination IPs
+  • Top 5 destination ports
+  • Connection frequency per destination
+
+
+8.6  Module: bpf/key_monitor.c — TTY Keystroke Monitoring (Disabled)
+-------------------------------------------------------------------------------
+Purpose:
+  Captures keystrokes typed in interactive terminals (bash, SSH, etc.).
+
+Probes:
+  ┌──────────────┬────────────────────────┬────────────────────────────────┐
+  │ Probe Name   │ Kernel Function Hooked │ What It Captures               │
+  ├──────────────┼────────────────────────┼────────────────────────────────┤
+  │ trace_keys   │ tty_audit_add_data     │ PID, COMM, cgroup_id,         │
+  │              │                        │ keystroke buffer (64B),        │
+  │              │                        │ byte count                     │
+  └──────────────┴────────────────────────┴────────────────────────────────┘
+
+Status: Temporarily disabled in the Python loader due to excessive noise
+from non-interactive processes. The code is fully functional and can be
+re-enabled by uncommenting the relevant lines in monitor.py.
+
+Features:
+  • ANSI escape sequence decoder (arrow keys, Home/End, Ctrl+C/D/L/U)
+  • Noise filter: ignores kworker, systemd, VS Code, and other
+    non-interactive processes
+  • Security use: detect command injection, password entry patterns,
+    unauthorized root sessions
+
+
+8.7  Module: src/monitor.py — Main Controller
+-------------------------------------------------------------------------------
+Purpose:
+  Central orchestrator that compiles BPF programs, attaches probes,
+  processes events, resolves hostnames, aggregates telemetry, and
+  renders terminal output.
+
+Size: 1091 lines
+
+Sub-Systems Within monitor.py:
+
+  A. BPF Assembly & Compilation
+     • Concatenates common.h + all .c files into one BCC text block
+     • Scans /proc/kallsyms for correct kernel function names
+     • Attaches kprobes and tracepoints with graceful fallback
+
+  B. ctypes Struct Mapping
+     • Event (560B), NetEvent (40B), PktEvent (32B), KeyEvent
+     • Exact mirror of C struct memory layout (field order + padding)
+
+  C. 3-Layer Hostname Resolution Engine
+     ┌─────────┬─────────────────────────────────┬────────────────────┐
+     │ Layer   │ Method                          │ Speed              │
+     ├─────────┼─────────────────────────────────┼────────────────────┤
+     │ Layer 1 │ Parse URL from /proc/pid/cmdline│ Instant, sync      │
+     │ Layer 2 │ Raw UDP socket sniff port 53    │ Real-time, bg      │
+     │         │ DNS responses, parse A-records  │ thread             │
+     │ Layer 3 │ socket.gethostbyaddr() via      │ Async, pooled      │
+     │         │ ThreadPoolExecutor(workers=6)   │                    │
+     └─────────┴─────────────────────────────────┴────────────────────┘
+
+  D. Network Telemetry Aggregator (NetTelemetry class)
+     • Thread-safe counters: pkts_in/out, bytes_in/out
+     • Live flow table: 5-tuple → _FlowStats (packets, bytes, last_ts)
+     • Top-N counters: source IPs, dest IPs, dest ports, connection freq
+     • Auto-prune: stale flows removed after 60 seconds of inactivity
+     • Reporter daemon: prints formatted summary table every 5 seconds
+
+  E. Event Display & Filtering
+     • Color-coded terminal output (green=EXEC, blue=FORK, red=EXIT,
+       yellow=OPEN, cyan=NET_TCP, magenta=KEY)
+     • Smart ARGV trimming (Chrome/Electron flags condensed)
+     • Noise filtering (ignores kworker, systemd, VS Code internals)
+
+  F. Background Threads
+     ┌──────────────────────────┬─────────────────────────────────────┐
+     │ Thread Name              │ Purpose                             │
+     ├──────────────────────────┼─────────────────────────────────────┤
+     │ MainThread               │ b.perf_buffer_poll() event loop     │
+     │ dns-sniffer              │ Raw socket DNS response capture     │
+     │ net-telemetry-reporter   │ 5-second telemetry snapshot + print │
+     │ container-map-refresh    │ Rescan /sys/fs/cgroup every 5s      │
+     │ rdns-0 through rdns-5   │ Async reverse DNS lookups           │
+     └──────────────────────────┴─────────────────────────────────────┘
+
+
+8.8  Module: src/container_map.py — Container Identity Resolution
+-------------------------------------------------------------------------------
+Purpose:
+  Maps kernel cgroup IDs (returned by bpf_get_current_cgroup_id())
+  to human-readable Docker container short-IDs.
+
+How It Works:
+  1. Walk /sys/fs/cgroup recursively
+  2. Find directories containing 64-hex-char Docker container IDs
+  3. Read numeric cgroup ID from cgroup.id file (cgroupv2)
+  4. Build map: cgroup_id (int) → container short-ID (12 chars)
+  5. Refresh the map every 5 seconds in a daemon thread
+
+Public API:
+  • start()                    — start background refresh (idempotent)
+  • get_container(cgroup_id)   — returns "host" or "abc123def456"
+  • snapshot()                 — copy of full current map
+
+Compatibility:
+  • cgroupv2 (preferred): reads cgroup.id for exact match with BPF
+  • cgroupv1 (fallback): uses directory inode as surrogate ID
+
+
+8.9  Module: src/event_store.py — SQLite Persistence & Rolling Windows
+-------------------------------------------------------------------------------
+Purpose:
+  Persists every kernel event to a local SQLite database and maintains
+  in-memory rolling windows per PID for contextual threat analysis.
+
+Database Schema (events.db):
+  ┌───────────────┬──────────┬──────────────────────────────────────────┐
+  │ Column        │ Type     │ Description                              │
+  ├───────────────┼──────────┼──────────────────────────────────────────┤
+  │ id            │ INTEGER  │ Auto-increment primary key               │
+  │ ts            │ TEXT     │ ISO-8601 UTC timestamp                   │
+  │ ts_epoch      │ REAL     │ Unix float for range queries             │
+  │ event_type    │ TEXT     │ EXEC / FORK / EXIT / OPEN / NET_TCP      │
+  │ pid           │ INTEGER  │ Process ID                               │
+  │ ppid          │ INTEGER  │ Parent process ID                        │
+  │ comm          │ TEXT     │ Process command name (16 chars)           │
+  │ container_id  │ TEXT     │ Docker short-ID or "host"                │
+  │ cgroup_id     │ INTEGER  │ Kernel cgroup ID                         │
+  │ filename      │ TEXT     │ File path (OPEN events only)             │
+  │ argv          │ TEXT     │ Command line (EXEC events only)          │
+  │ dst_ip        │ TEXT     │ Destination IP (NET_TCP only)            │
+  │ dst_port      │ INTEGER  │ Destination port (NET_TCP only)          │
+  │ hostname      │ TEXT     │ Resolved hostname (NET_TCP only)         │
+  │ extra         │ TEXT     │ JSON blob for future extensibility       │
+  └───────────────┴──────────┴──────────────────────────────────────────┘
+
+  Indexes: pid, ts_epoch, event_type
+
+Performance:
+  • SQLite WAL mode: concurrent readers while monitor writes
+  • PRAGMA synchronous=NORMAL: fast writes with data safety
+  • Thread-local connections: safe for multi-threaded callbacks
+
+Rolling Windows:
+  • deque per PID, maxlen=50 events
+  • Purpose: provides a contextual "behavior window" for LLM triage —
+    the LLM receives the last 50 events for a suspicious PID, giving
+    it enough context to identify multi-step attack patterns.
+
+Query API:
+  • recent_events(n=100, event_type=None) — last N events from SQLite
+  • get_window(pid) — last 50 events for a specific PID
+  • get_all_windows() — all active PID windows (for batch LLM triage)
+
+
+8.10  Mermaid Diagram — Module Dependency Graph
+-------------------------------------------------------------------------------
+
+```mermaid
+flowchart TD
+    subgraph KernelModules["Kernel C Modules (compiled as one unit by BCC)"]
+        CH["common.h<br/>Structs · Perf Outputs · Heap"]
+        EM["exec_monitor.c<br/>EXEC · FORK · EXIT"]
+        FM["file_monitor.c<br/>OPEN"]
+        NM["net_monitor.c<br/>NET_TCP · PKT_TX · PKT_RX"]
+        KM["key_monitor.c<br/>KEY (disabled)"]
+        CH --> EM & FM & NM & KM
+    end
+
+    subgraph PythonModules["Python User-Space Modules"]
+        MON["monitor.py<br/>Main Controller<br/>1091 lines"]
+        CMAP["container_map.py<br/>cgroup → Docker ID<br/>192 lines"]
+        ESTORE["event_store.py<br/>SQLite + Windows<br/>263 lines"]
+    end
+
+    MON -->|import| CMAP
+    MON -->|import| ESTORE
+    MON -->|BCC compile| CH
+
+    ESTORE --> DB[("events.db<br/>SQLite WAL")]
+    CMAP --> CGROUP[("/sys/fs/cgroup<br/>Linux cgroup filesystem")]
+
+    MON --> KALLSYMS[("/proc/kallsyms<br/>Kernel symbol table")]
+    MON --> PROC[("/proc/pid/cmdline<br/>Process arguments")]
+    MON --> RAWSOCK[("Raw UDP Socket<br/>Port 53 DNS sniffer")]
+```
+
+
+8.11  Feature Summary Table
+-------------------------------------------------------------------------------
+
+  ┌────┬──────────────────────────────────┬────────────┬────────────────────┐
+  │ #  │ Feature                          │ Status     │ Module(s)          │
+  ├────┼──────────────────────────────────┼────────────┼────────────────────┤
+  │  1 │ Process EXEC monitoring          │ Active     │ exec_monitor.c     │
+  │  2 │ Process FORK monitoring          │ Active     │ exec_monitor.c     │
+  │  3 │ Process EXIT monitoring          │ Active     │ exec_monitor.c     │
+  │  4 │ Full ARGV capture (256B)         │ Active     │ exec_monitor.c     │
+  │  5 │ Parent PID (PPID) tracking       │ Active     │ exec_monitor.c     │
+  │  6 │ cgroup ID on all events          │ Active     │ common.h (all)     │
+  │  7 │ File OPEN monitoring             │ Active     │ file_monitor.c     │
+  │  8 │ Filename path capture (256B)     │ Active     │ file_monitor.c     │
+  │  9 │ TCP outbound connect tracking    │ Active     │ net_monitor.c      │
+  │ 10 │ Per-packet TX telemetry          │ Active     │ net_monitor.c      │
+  │ 11 │ Per-packet RX telemetry          │ Active     │ net_monitor.c      │
+  │ 12 │ 5-tuple flow table               │ Active     │ monitor.py         │
+  │ 13 │ Traffic rate calculation (B/s)    │ Active     │ monitor.py         │
+  │ 14 │ Top-5 source IPs                 │ Active     │ monitor.py         │
+  │ 15 │ Top-5 destination IPs            │ Active     │ monitor.py         │
+  │ 16 │ Top-5 destination ports          │ Active     │ monitor.py         │
+  │ 17 │ Connection frequency tracking    │ Active     │ monitor.py         │
+  │ 18 │ Active + unique flow count       │ Active     │ monitor.py         │
+  │ 19 │ Stale flow pruning (60s)         │ Active     │ monitor.py         │
+  │ 20 │ Hostname resolution (Layer 1)    │ Active     │ monitor.py         │
+  │ 21 │ DNS sniffer (Layer 2)            │ Active     │ monitor.py         │
+  │ 22 │ Reverse DNS pool (Layer 3)       │ Active     │ monitor.py         │
+  │ 23 │ Docker container resolution      │ Active     │ container_map.py   │
+  │ 24 │ SQLite event persistence         │ Active     │ event_store.py     │
+  │ 25 │ Rolling per-PID windows          │ Active     │ event_store.py     │
+  │ 26 │ TTY keystroke capture            │ Disabled   │ key_monitor.c      │
+  │ 27 │ ANSI escape sequence decode      │ Disabled   │ monitor.py         │
+  │ 28 │ LLM-based threat triage          │ Planned    │ (future module)    │
+  │ 29 │ Dashboard / web UI               │ Planned    │ (future module)    │
+  │ 30 │ Alert generation                 │ Planned    │ (future module)    │
+  └────┴──────────────────────────────────┴────────────┴────────────────────┘
+
+  Active features: 25 / 30
+  Disabled:         2 / 30    (keystroke probes — noisy, code ready)
+  Planned:          3 / 30    (LLM triage, dashboard, alerting)
+
+
+===============================================================================
+END OF SECTIONS 7 & 8
+===============================================================================

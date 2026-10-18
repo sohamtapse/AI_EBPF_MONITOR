@@ -1,0 +1,141 @@
+{
+  "_comment": "ai-ebpf-monitor threat detection rules — edit freely, no Python changes needed.",
+
+  "score_threshold": 40,
+  "rate_limit_s": 10,
+  "baseline_min_samples": 5,
+  "baseline_alpha": 0.1,
+
+  "scoring": {
+    "webserver_spawned_shell":           45,
+    "webserver_spawned_interpreter":     30,
+    "exec_from_tmp":                     40,
+    "sensitive_file_access_high":        40,
+    "sensitive_file_access_low":         15,
+    "netcat_tool":                       35,
+    "reverse_shell_pattern":             35,
+    "suspicious_port":                   25,
+    "high_exec_rate":                    20,
+    "high_exec_rate_threshold":          15,
+    "high_open_write_rate":              40,
+    "high_open_write_rate_threshold":    35,
+    "ip_fanout":                         15,
+    "ip_fanout_threshold":               8,
+    "cryptominer":                       50,
+    "suspicious_exact_comm":             15,
+    "baseline_exec_bonus":               20,
+    "baseline_net_bonus":                15,
+    "baseline_deviation_threshold":      5,
+    "baseline_bonus_cap":                30
+  },
+
+  "_comment_webservers": "Only real production servers — NOT node/php/ruby/python (dev tools).",
+  "webservers": [
+    "nginx", "apache2", "httpd", "apache",
+    "gunicorn", "uwsgi", "caddy", "lighttpd",
+    "traefik", "haproxy", "php-fpm",
+    "unicorn", "puma",
+    "uvicorn", "hypercorn", "daphne",
+    "tornado", "cheroot"
+  ],
+
+  "shells": [
+    "bash", "sh", "dash", "zsh", "fish",
+    "ksh", "tcsh", "csh", "ash", "rbash", "rksh"
+  ],
+
+  "interpreters": [
+    "python", "python3", "python2",
+    "python2.7", "python3.10", "python3.11", "python3.12",
+    "perl", "perl5", "lua",
+    "Rscript", "julia"
+  ],
+
+  "netcat_tools": [
+    "nc", "ncat", "netcat",
+    "ncat.traditional", "nc.openbsd",
+    "socat", "nmap"
+  ],
+
+  "cryptominers": [
+    "xmrig", "minerd", "cpuminer",
+    "ethminer", "claymore", "cgminer",
+    "bfgminer", "ccminer", "t-rex", "phoenixminer",
+    "nbminer", "lolminer", "teamredminer"
+  ],
+
+  "_comment_keywords": "Exact comm names only — no substring matching to avoid tracker-miner-fs etc.",
+  "suspicious_exact_comms": [
+    "backdoor", "rootkit", "payload",
+    "dropper", "cryptominer", "coinminer",
+    "mirai", "meterpreter", "empire",
+    "cobalt", "covenant", "havoc"
+  ],
+
+  "_comment_sensitive": "high = 40pts (almost always malicious), low = 15pts (noisy, needs combining).",
+  "sensitive_files_high": [
+    "/etc/shadow",
+    "/etc/gshadow",
+    "/etc/sudoers",
+    "/root/.ssh/authorized_keys",
+    "/root/.ssh/id_rsa",
+    "/root/.ssh/id_ed25519",
+    "/etc/ssh/sshd_config"
+  ],
+
+  "sensitive_files_low": [
+    "/etc/passwd",
+    "/etc/crontab"
+  ],
+
+  "_comment_prefixes": "Removed /etc/hosts (every networked app reads it), /root/ and /boot/ moved to high-score files list, /proc/sys/ removed (too broad).",
+  "sensitive_prefixes_high": [
+    "/etc/sudoers.d/",
+    "/etc/cron.d/",
+    "/etc/cron.daily/",
+    "/etc/cron.hourly/"
+  ],
+
+  "sensitive_prefixes_low": [
+    "/etc/init",
+    "/etc/systemd/system",
+    "/.ssh/"
+  ],
+
+  "_comment_allowlist": "These comms are exempt from ALL sensitive-file rules (they legitimately read these files).",
+  "sensitive_file_allowlist_comms": [
+    "ls", "id", "sudo", "sshd", "login", "cron", "crond",
+    "systemd", "systemd-logind", "systemd-resolved",
+    "ps", "top", "htop", "getent", "nscd", "sssd",
+    "dbus-daemon", "polkit", "pkexec",
+    "useradd", "usermod", "userdel", "passwd",
+    "chage", "shadow", "pam_unix",
+    "curl", "git", "python", "python3", "bash", "sh", "grep"
+  ],
+
+  "exec_from_tmp_prefixes": [
+    "/tmp/",
+    "/dev/shm/",
+    "/var/tmp/"
+  ],
+
+  "_comment_ports": "Removed 2222 (alt-SSH), 1234 (dev), 9999 (dev servers). Kept confirmed C2 ports.",
+  "suspicious_ports": [
+    4444, 4445, 4446,
+    1337, 31337,
+    6666, 6667,
+    12345, 54321
+  ],
+
+  "reverse_shell_patterns": [
+    "-e\\s+/bin/(ba)?sh",
+    "mkfifo\\s+",
+    "/dev/tcp/",
+    "/dev/udp/",
+    "bash\\s+-i",
+    "exec\\s+\\d+<>",
+    "0>&1\\s+2>&1",
+    "python.*socket.*connect",
+    "perl.*socket.*connect"
+  ]
+}

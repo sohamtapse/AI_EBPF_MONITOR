@@ -250,10 +250,101 @@ a per-pid rolling window ready for LLM triage.
 ===============================================================================
 4. WHAT IS NEXT
 ===============================================================================
-- Step 4: src/llm_triage.py
-    Cheap local filter on rolling windows -> LLM call for flagged windows ->
-    threat_score (0-100), category, explanation. Log latency + token count.
+- Step 4: src/llm_triage.py (COMPLETED)
 - Step 5: Flask dashboard listing recent alerts sorted by threat_score.
 - Step 6: tests/attack_scenarios/ shell scripts + detection results table.
 - Step 7: Falco baseline comparison.
 - Step 8: Overhead measurement (CPU/mem, p50/p95 latency).
+
+
+===============================================================================
+Date: 2026-10-18
+Title: Step 4 LLM Triage Pipeline & Detection Engine Fixes
+===============================================================================
+
+GOAL: Fix eBPF process execution data capture, implement child process burst
+window aggregation, tune local scoring rules, and integrate the LLM triage pipeline.
+
+===============================================================================
+1. PROBLEMS SOLVED & ARCHITECTURAL FIXES
+===============================================================================
+• Problem 1: Exec Probe Timing & Stale Process Metadata
+  - Issue: The original kprobe on `bprm_execve` fired BEFORE exec completed.
+    At that point, `comm` still held the parent process name (e.g. bash/cp) and
+    `argv` was not yet populated in the new user memory map. Renamed binaries
+    like `/tmp/xmrig` and `/tmp/payload_atk` missed detection.
+  - Solution: Switched EXEC probe to `kretprobe:bprm_execve` which fires AFTER
+    execve completes. Process `comm` reflects the newly executed binary, `argv`
+    contains the actual command-line arguments, and `filename` is resolved directly
+    from `argv[0]`.
+
+• Problem 2: Clang static_assert Compilation Failures
+  - Issue: Kernel headers (specifically `linux/fs.h` transitively pulled in by
+    network headers) triggered `static_assert(sizeof(struct filename) % 64 == 0)`
+    failures during Clang JIT compilation under BCC.
+  - Solution: Added `#define static_assert(expr, ...)` and `#define _Static_assert(expr, ...)`
+    suppression at the very top of `bpf/common.h` before any kernel includes.
+
+• Problem 3: Short-Lived Process Burst Blindspot (Ransomware / Loops)
+  - Issue: Scenarios like `ransomware_burst` and `exec_loop` execute hundreds of
+    short-lived processes (each `cat`/`echo` gets a new PID). Per-PID windows
+    contained only 1 or 2 events, so count-based thresholds (>20 opens) never fired.
+  - Solution: Added PPID (parent process) burst windows in `event_store.py`. Child
+    events are aggregated under `_ppid_windows[ppid]`. `monitor.py` evaluates both
+    the process window and parent PPID window for rapid open/exec bursts.
+
+• Problem 4: False Positive Storm on /etc/passwd & Background Daemons
+  - Issue: Standard Linux commands (`ls`, `ps`, `curl`, `git`, `python3`) legitimately
+    read `/etc/passwd`. Flagging all `/etc/passwd` reads caused 100+ false alarms.
+    Furthermore, desktop background processes doing 21 writes exceeded the write threshold.
+  - Solution:
+      a. Restricted immediate triage triggers to `SENSITIVE_FILES_HIGH` (`/etc/shadow`,
+         `/etc/sudoers`, `/root/.ssh/*`). `/etc/passwd` remains low-score (15 pts) and
+         only alerts when combined with other indicators.
+      b. Added common utilities (`curl`, `git`, `python3`, `bash`, `sh`, `grep`) to
+         `sensitive_file_allowlist_comms`.
+      c. Raised `high_open_write_rate_threshold` from 20 to 35, filtering background
+         desktop noise while reliably capturing ransomware bursts (300+ writes).
+      d. Raised `webserver_spawned_shell` score to 45 so standalone webshell attacks
+         confidently clear the local threshold of 40.
+
+• Problem 5: Evaluation Script Field Alignment
+  - Issue: `evaluate.py` expected `"reasons"`, whereas `llm_triage.py` logs
+    `"local_reasons"`, causing reason details in evaluation outputs to be empty.
+  - Solution: Updated `KEYS["reasons"]` in `tests/evaluate.py` to match both.
+
+===============================================================================
+2. UPDATED FILES
+===============================================================================
+1. bpf/common.h:
+   - Added global `static_assert` and `_Static_assert` suppression before kernel headers.
+   - Added `open_flags` and `_pad2` alignment to `struct event`.
+
+2. bpf/exec_monitor.c:
+   - Converted `trace_exec` to clean kretprobe post-exec handler with safe kernel reads.
+
+3. bpf/file_monitor.c:
+   - Captured file open access flags (`open_flags`) to distinguish read vs write opens.
+
+4. src/event_store.py:
+   - Added `_ppid_windows` deque store for parent-child process burst aggregation.
+   - Added `_pid_to_comm` map and `get_comm_for_pid()` helper.
+   - Added `open_flags` column to `events` table in SQLite schema.
+
+5. src/monitor.py:
+   - Attached `kretprobe` to `bprm_execve` with kprobe fallback.
+   - Decoded executable filename from `argv` on EXEC events.
+   - Added sensitive file immediate trigger and PPID window burst triage trigger on OPEN and EXEC.
+
+6. src/llm_triage.py:
+   - Added `is_sensitive_access()` helper restricted to high-sensitivity files.
+   - Enhanced Rule 1 to detect webserver spawned shells across window events and parent PPIDs.
+   - Removed single-directory restriction from Rule 8 (high write open rate).
+
+7. src/rules.json:
+   - Set `webserver_spawned_shell` to 45 and `high_open_write_rate` to 40.
+   - Raised `high_open_write_rate_threshold` to 35.
+   - Added common utilities to `sensitive_file_allowlist_comms`.
+
+8. tests/evaluate.py:
+   - Added `"local_reasons"` to `KEYS["reasons"]`.

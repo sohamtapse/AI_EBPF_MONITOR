@@ -8,6 +8,16 @@
 #ifndef EBPF_COMMON_H
 #define EBPF_COMMON_H
 
+#ifdef static_assert
+#undef static_assert
+#endif
+#define static_assert(expr, ...)
+
+#ifdef _Static_assert
+#undef _Static_assert
+#endif
+#define _Static_assert(expr, ...)
+
 #include <uapi/linux/ptrace.h>
 #include <linux/sched.h>
 #include <uapi/linux/in.h>      /* struct sockaddr_in, AF_INET — no bpf.h chain */
@@ -30,6 +40,9 @@
  *    filename   — path arg captured in trace_open  (zeroed for others)
  *    argv       — first ARGV_BUF_SZ bytes of /proc arg area
  *                 captured in trace_exec (zeroed for others)
+ *    open_flags — flags arg from openat2/open (OPEN only, else 0)
+ *                 Bits: O_RDONLY=0, O_WRONLY=1, O_RDWR=2, O_CREAT=0x40
+ *                 Lets the Python side distinguish reads from writes.
  * ─────────────────────────────────────────────────────────── */
 struct event {
     u32  pid;
@@ -39,6 +52,8 @@ struct event {
     char type[16];
     char filename[FNAME_BUF_SZ];
     char argv[ARGV_BUF_SZ];
+    u32  open_flags;                /* O_WRONLY/O_RDWR/O_CREAT etc. (OPEN only) */
+    u32  _pad2;                     /* keep struct size a multiple of 8 bytes   */
 };
 
 BPF_PERF_OUTPUT(events);

@@ -9,3 +9,13 @@ events.db-shm
 __pycache__/
 *.pyc
 *.pyo
+
+# Secrets — never commit
+.env
+
+# LLM triage log (may contain sensitive event data)
+triage.jsonl
+
+# Evaluation run outputs
+scenarios.jsonl
+results.csv

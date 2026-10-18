@@ -15,9 +15,10 @@ from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
-# ─── Step 2 + 3 pipeline ─────────────────────────────────────────
+# ─── Step 2 + 3 + 4 pipeline ────────────────────────────────────
 import container_map   # cgroup_id → container_id resolution
 import event_store     # canonical dict + SQLite + rolling windows
+import llm_triage      # weighted scorer + Gemini LLM triage
 # ─────────────────────────────────────────────────────────────────
 
 
@@ -80,6 +81,17 @@ print("[+] Container map started (cgroup_id → container_id)")
 # start flowing.  DB path: <repo_root>/events.db
 event_store._get_conn()
 print(f"[+] Event store ready → {event_store.DB_PATH}")
+
+# ── Step 4: start LLM triage pipeline ──────────────────────────────
+llm_triage.start()
+print(
+    f"[+] LLM triage started  "
+    f"model={llm_triage.GEMINI_MODEL}  "
+    f"threshold={llm_triage.SCORE_THRESHOLD}  "
+    f"rate_limit={llm_triage.RATE_LIMIT_S}s"
+)
+if not llm_triage.GEMINI_API_KEY:
+    print("[!] GEMINI_API_KEY not set — local scorer active, LLM calls will fail")
 
 
 # ─────────────────────────────────────────
@@ -318,13 +330,30 @@ def _dns_sniffer() -> None:
 attached = {}
 
 # ── EXEC ──
+# Attach kretprobe so trace_exec fires AFTER exec completes:
+# comm and argv are accurate and reflect the new binary.
+# Fall back to kprobe if kretprobe fails.
 sym = find_symbol(["bprm_execve", "do_execveat_common"])
 if sym:
-    b.attach_kprobe(event=sym, fn_name="trace_exec")
-    attached["EXEC"] = sym
-    print(f"[+] EXEC    → {sym}")
+    _exec_attached = False
+    try:
+        b.attach_kretprobe(event=sym, fn_name="trace_exec")
+        attached["EXEC"] = f"{sym} (kretprobe, post-exec)"
+        _exec_attached = True
+        print(f"[+] EXEC    → {sym} (kretprobe, post-exec)")
+    except Exception as _e:
+        print(f"[!] EXEC kretprobe unavailable ({_e}), trying kprobe…")
+
+    if not _exec_attached:
+        try:
+            b.attach_kprobe(event=sym, fn_name="trace_exec")
+            attached["EXEC"] = f"{sym} (kprobe, pre-exec)"
+            print(f"[+] EXEC    → {sym} (kprobe — pre-exec fallback)")
+        except Exception as _e:
+            print(f"[-] EXEC attach failed: {_e}")
 else:
     print("[-] EXEC    → not found")
+
 
 # ── FORK ──
 sym = find_symbol(["kernel_clone", "_do_fork", "do_fork"])
@@ -408,14 +437,25 @@ TASK_COMM_LEN = 16
 class Event(ctypes.Structure):
     """Mirrors struct event in common.h (EXEC / FORK / EXIT / OPEN)."""
     _fields_ = [
-        ("pid",       ctypes.c_uint32),
-        ("ppid",      ctypes.c_uint32),
-        ("cgroup_id", ctypes.c_uint64),
-        ("comm",      ctypes.c_char * TASK_COMM_LEN),
-        ("type",      ctypes.c_char * 16),
-        ("filename",  ctypes.c_char * FNAME_BUF_SZ),
-        ("argv",      ctypes.c_char * ARGV_BUF_SZ),
+        ("pid",        ctypes.c_uint32),
+        ("ppid",       ctypes.c_uint32),
+        ("cgroup_id",  ctypes.c_uint64),
+        ("comm",       ctypes.c_char * TASK_COMM_LEN),
+        ("type",       ctypes.c_char * 16),
+        ("filename",   ctypes.c_char * FNAME_BUF_SZ),
+        ("argv",       ctypes.c_char * ARGV_BUF_SZ),
+        ("open_flags", ctypes.c_uint32),  # O_WRONLY/O_RDWR/O_CREAT (OPEN only)
+        ("_pad2",      ctypes.c_uint32),  # alignment pad
     ]
+
+
+# Open-flag constants (Linux/x86-64) — used by print_process_event
+O_ACCMODE = 0x3
+O_RDONLY  = 0x0
+O_WRONLY  = 0x1
+O_RDWR    = 0x2
+O_CREAT   = 0x40
+O_TRUNC   = 0x200
 
 
 class NetEvent(ctypes.Structure):
@@ -885,14 +925,24 @@ def print_process_event(cpu, data, size):
     # Decode enriched fields
     argv  = ""
     fname = ""
+    open_flags_val = 0
     if etype == "EXEC":
         argv = decode_argv(bytes(ev.argv))
+        fname = decode_filename(bytes(ev.filename))
+        if not fname and argv:
+            fname = argv.split()[0]
         if argv:
             line += f"  ARGV={argv!r}"
-    elif etype == "OPEN":
-        fname = decode_filename(bytes(ev.filename))
         if fname:
             line += f"  FILE={fname!r}"
+    elif etype == "OPEN":
+        fname = decode_filename(bytes(ev.filename))
+        open_flags_val = ev.open_flags
+        if fname:
+            acc = open_flags_val & O_ACCMODE
+            mode_str = {O_RDONLY: "r", O_WRONLY: "w", O_RDWR: "rw"}.get(acc, "?")
+            creat = "+creat" if (open_flags_val & O_CREAT) else ""
+            line += f"  FILE={fname!r} [{mode_str}{creat}]"
 
     print(line)
 
@@ -906,8 +956,35 @@ def print_process_event(cpu, data, size):
         cgroup_id    = ev.cgroup_id,
         filename     = fname,
         argv         = argv,
+        open_flags   = open_flags_val,
     )
     event_store.persist(event)
+
+    # ── Step 4: triage on EXEC and OPEN ─────────────────────────
+    if etype == "EXEC":
+        window = event_store.get_window(ev.pid)
+        ppid_window = event_store.get_ppid_window(ev.ppid) if ev.ppid > 1 else []
+        ppid_exec_count = sum(1 for e in ppid_window if e.get("event_type") == "EXEC")
+        if ppid_exec_count >= 15:
+            llm_triage.submit(ev.ppid, ppid_window)
+        else:
+            llm_triage.submit(ev.pid, window)
+    elif etype == "OPEN":
+        window = event_store.get_window(ev.pid)
+        open_count = sum(1 for e in window if e.get("event_type") == "OPEN")
+        ppid_window = event_store.get_ppid_window(ev.ppid) if ev.ppid > 1 else []
+        ppid_open_count = sum(1 for e in ppid_window if e.get("event_type") == "OPEN")
+
+        # Trigger on ransomware pattern (many opens in process or across parent loop)
+        # OR on sensitive file access
+        if (
+            open_count >= 35
+            or ppid_open_count >= 35
+            or (fname and llm_triage.is_sensitive_access(fname, comm))
+        ):
+            target_pid = ev.ppid if (ppid_open_count >= 35 and open_count < 35) else ev.pid
+            target_win = ppid_window if (ppid_open_count >= 35 and open_count < 35) else window
+            llm_triage.submit(target_pid, target_win)
 
 
 def print_net_event(cpu, data, size):
@@ -1003,6 +1080,10 @@ def print_net_event(cpu, data, size):
         argv         = argv_display or cmdline or "",
     )
     event_store.persist(event)
+
+    # ── Step 4: triage on every NET_TCP event ────────────────────
+    window = event_store.get_window(ev.pid)
+    llm_triage.submit(ev.pid, window)
 
 
 def print_key_event(cpu, data, size):

@@ -95,6 +95,7 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             cgroup_id    INTEGER,
             filename     TEXT,
             argv         TEXT,
+            open_flags   INTEGER DEFAULT 0,
             dst_ip       TEXT,
             dst_port     INTEGER,
             hostname     TEXT,
@@ -116,7 +117,9 @@ def _create_schema(conn: sqlite3.Connection) -> None:
 # ── rolling windows ───────────────────────────────────────────────────────────
 
 _window_lock = threading.Lock()
-_windows: dict[int, deque] = {}   # pid -> deque[event_dict]
+_windows: dict[int, deque] = {}        # pid -> deque[event_dict]
+_ppid_windows: dict[int, deque] = {}   # ppid -> deque[event_dict] (child process burst aggregation)
+_pid_to_comm: dict[int, str] = {}      # pid -> comm cache
 
 
 def _push_to_window(pid: int, event: dict) -> None:
@@ -125,12 +128,35 @@ def _push_to_window(pid: int, event: dict) -> None:
             _windows[pid] = deque(maxlen=WINDOW_SIZE)
         _windows[pid].append(event)
 
+        comm = event.get("comm")
+        if comm:
+            _pid_to_comm[pid] = comm
+
+        ppid = event.get("ppid")
+        if ppid and ppid > 1:
+            if ppid not in _ppid_windows:
+                _ppid_windows[ppid] = deque(maxlen=WINDOW_SIZE * 2)
+            _ppid_windows[ppid].append(event)
+
 
 def get_window(pid: int) -> list[dict]:
     """Return a snapshot of the rolling window for *pid* (oldest first)."""
     with _window_lock:
         dq = _windows.get(pid)
         return list(dq) if dq else []
+
+
+def get_ppid_window(ppid: int) -> list[dict]:
+    """Return a snapshot of child events grouped under *ppid* (oldest first)."""
+    with _window_lock:
+        dq = _ppid_windows.get(ppid)
+        return list(dq) if dq else []
+
+
+def get_comm_for_pid(pid: int) -> str:
+    """Return cached comm for a given PID if known."""
+    with _window_lock:
+        return _pid_to_comm.get(pid, "")
 
 
 def get_all_windows() -> dict[int, list[dict]]:
@@ -158,6 +184,7 @@ def build_process_event(
     cgroup_id:    int,
     filename: str = "",
     argv:     str = "",
+    open_flags: int = 0,
     extra:    Optional[dict] = None,
 ) -> dict:
     """Build a canonical event dict for EXEC / FORK / EXIT / OPEN events."""
@@ -172,6 +199,7 @@ def build_process_event(
         "cgroup_id":    cgroup_id,
         "filename":     filename or None,
         "argv":         argv     or None,
+        "open_flags":   open_flags,
         "dst_ip":       None,
         "dst_port":     None,
         "hostname":     None,
@@ -225,10 +253,11 @@ def persist(event: dict) -> None:
             """
             INSERT INTO events
                 (ts, ts_epoch, event_type, pid, ppid, comm, container_id,
-                 cgroup_id, filename, argv, dst_ip, dst_port, hostname, extra)
+                 cgroup_id, filename, argv, open_flags,
+                 dst_ip, dst_port, hostname, extra)
             VALUES
                 (:ts, :ts_epoch, :event_type, :pid, :ppid, :comm,
-                 :container_id, :cgroup_id, :filename, :argv,
+                 :container_id, :cgroup_id, :filename, :argv, :open_flags,
                  :dst_ip, :dst_port, :hostname, :extra)
             """,
             event,
