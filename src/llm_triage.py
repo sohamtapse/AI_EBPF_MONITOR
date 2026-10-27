@@ -7,9 +7,10 @@ Stage 1 -- Weighted Scorer  (local, < 1 ms, runs on EVERY submitted window)
     suspicion score 0-100.  Windows below SCORE_THRESHOLD are silently
     discarded -- zero LLM cost, zero latency impact on the BPF loop.
 
-Stage 2 -- Gemini LLM  (only for flagged windows, score >= threshold)
+Stage 2 -- Unsloth Fine-Tuned LLM  (only for flagged windows, score >= threshold)
     The flagged window + local score + triggered reasons are sent as
-    a compact JSON prompt to gemini-2.0-flash.  The model returns:
+    a compact JSON prompt to the fine-tuned Llama-3.2-1B-Instruct model
+    served via an OpenAI-compatible endpoint (Unsloth).  The model returns:
         threat_score  int   (0-100, independent re-score)
         category      str   (e.g. reverse_shell, ransomware, ...)
         explanation   str   (<=120 words, plain-English for SOC analyst)
@@ -23,7 +24,7 @@ Public API
 
 Environment variables  (loaded from <repo>/.env automatically)
 ---------------------
-    GEMINI_API_KEY   required for LLM calls (get from aistudio.google.com)
+    UNSLOTH_API_KEY  required for LLM calls (API key for Unsloth endpoint)
     TRIAGE_LOG       override log path (default: <repo>/triage.jsonl)
     See .env.example for all available options.
 """
@@ -39,6 +40,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
+
+try:
+    from openai import OpenAI as _OpenAI
+except ImportError:  # pragma: no cover
+    _OpenAI = None  # type: ignore[assignment,misc]
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Optional
@@ -105,12 +111,26 @@ _SC = _R.get("scoring", {})   # shorthand for scoring weights
 SCORE_THRESHOLD = int(os.environ.get(
     "TRIAGE_SCORE_THRESHOLD", _R.get("score_threshold", 40)
 ))
-GEMINI_MODEL    = "gemini-2.5-flash"
+# ── Unsloth fine-tuned model (OpenAI-compatible endpoint) ────────────────────
+UNSLOTH_BASE_URL = os.environ.get(
+    "UNSLOTH_BASE_URL", "http://192.168.56.1:8888/v1"
+)
+UNSLOTH_API_KEY  = os.environ.get(
+    "UNSLOTH_API_KEY", "sk-unsloth-19a0b024b41579f11895795629e60e71"
+)
+UNSLOTH_MODEL    = os.environ.get(
+    "UNSLOTH_MODEL",
+    "unsloth_Llama-3.2-1B-Instruct__project-ai-ebpf_1792993438",
+)
+
+# ── [COMMENTED OUT] Gemini config ────────────────────────────────────────────
+# GEMINI_MODEL    = "gemini-2.5-flash"
+# GEMINI_API_KEY  = os.environ.get("GEMINI_API_KEY", "")
+
 TRIAGE_LOG      = os.environ.get(
     "TRIAGE_LOG",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "triage.jsonl"),
 )
-GEMINI_API_KEY  = os.environ.get("GEMINI_API_KEY", "")
 RATE_LIMIT_S    = int(os.environ.get(
     "TRIAGE_RATE_LIMIT_S", _R.get("rate_limit_s", 10)
 ))
@@ -403,12 +423,36 @@ def score_window(window: list) -> tuple:
     return min(score, 100), reasons
 
 
-# ── Gemini REST call (stdlib urllib -- zero new dependencies) ─────────────────
+# ── [COMMENTED OUT] Gemini REST call ─────────────────────────────────────────
+# _GEMINI_ENDPOINT = (
+#     "https://generativelanguage.googleapis.com/v1beta/models/"
+#     "{model}:generateContent?key={key}"
+# )
+#
+# def _call_gemini(payload: dict) -> dict:
+#     """POST *payload* to Gemini REST API."""
+#     if not GEMINI_API_KEY:
+#         raise RuntimeError("GEMINI_API_KEY not set")
+#     body = json.dumps({
+#         "system_instruction": {"parts": [{"text": _SYSTEM_PROMPT}]},
+#         "contents": [{"parts": [{"text": json.dumps(payload, default=str)}]}],
+#         "generationConfig": {"temperature": 0.2, "maxOutputTokens": 350},
+#     }, default=str).encode()
+#     url = _GEMINI_ENDPOINT.format(model=GEMINI_MODEL, key=GEMINI_API_KEY)
+#     req = urllib.request.Request(url, data=body,
+#                                  headers={"Content-Type": "application/json"},
+#                                  method="POST")
+#     with urllib.request.urlopen(req, timeout=30) as resp:
+#         raw = json.loads(resp.read().decode())
+#     text  = raw["candidates"][0]["content"]["parts"][0]["text"]
+#     usage = raw.get("usageMetadata", {})
+#     result = _extract_json(text)
+#     result["_prompt_tokens"] = usage.get("promptTokenCount", 0)
+#     result["_output_tokens"] = usage.get("candidatesTokenCount", 0)
+#     return result
 
-_GEMINI_ENDPOINT = (
-    "https://generativelanguage.googleapis.com/v1beta/models/"
-    "{model}:generateContent?key={key}"
-)
+
+# ── Shared system prompt ───────────────────────────────────────────────────────
 
 _SYSTEM_PROMPT = (
     "You are a cybersecurity analyst reviewing eBPF system-call telemetry "
@@ -444,54 +488,43 @@ def _extract_json(text: str) -> dict:
         raise
 
 
-def _call_gemini(payload: dict) -> dict:
+# ── Unsloth fine-tuned LLM call (OpenAI-compatible endpoint) ──────────────────
+
+def _call_unsloth(payload: dict) -> dict:
     """
-    POST *payload* to Gemini REST API.
-    Returns parsed result dict with extra keys _prompt_tokens, _output_tokens.
-    Raises RuntimeError / urllib.error.HTTPError on failure.
+    Send *payload* to the fine-tuned Unsloth model via an OpenAI-compatible
+    REST endpoint.  Returns a result dict with keys:
+        threat_score, category, explanation,
+        _prompt_tokens, _output_tokens
+    Raises RuntimeError when the openai package is unavailable or the call fails.
     """
-    if not GEMINI_API_KEY:
+    if _OpenAI is None:
         raise RuntimeError(
-            "GEMINI_API_KEY not set -- export GEMINI_API_KEY=<your key>"
+            "openai package not installed -- run: pip install openai"
         )
 
-    body = json.dumps(
-        {
-            "system_instruction": {
-                "parts": [{"text": _SYSTEM_PROMPT}]
-            },
-            "contents": [
-                {
-                    "parts": [
-                        {"text": json.dumps(payload, default=str)}
-                    ]
-                }
-            ],
-            "generationConfig": {
-                "temperature":     0.2,
-                "maxOutputTokens": 350,
-            },
-        },
-        default=str,
-    ).encode()
-
-    url = _GEMINI_ENDPOINT.format(model=GEMINI_MODEL, key=GEMINI_API_KEY)
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
+    client = _OpenAI(
+        base_url=UNSLOTH_BASE_URL,
+        api_key=UNSLOTH_API_KEY,
+        timeout=30,
     )
 
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        raw = json.loads(resp.read().decode())
+    resp = client.chat.completions.create(
+        model=UNSLOTH_MODEL,
+        messages=[
+            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "user",   "content": json.dumps(payload, default=str)},
+        ],
+        temperature=0.2,
+        max_tokens=350,
+    )
 
-    text  = raw["candidates"][0]["content"]["parts"][0]["text"]
-    usage = raw.get("usageMetadata", {})
+    text  = resp.choices[0].message.content or ""
+    usage = resp.usage  # CompletionUsage object (may be None)
 
     result = _extract_json(text)
-    result["_prompt_tokens"] = usage.get("promptTokenCount",     0)
-    result["_output_tokens"] = usage.get("candidatesTokenCount", 0)
+    result["_prompt_tokens"] = getattr(usage, "prompt_tokens",     0) if usage else 0
+    result["_output_tokens"] = getattr(usage, "completion_tokens", 0) if usage else 0
     return result
 
 
@@ -569,7 +602,7 @@ _started_lock = threading.Lock()
 
 
 def _worker() -> None:
-    """Drain _work_q, call Gemini for each item, log results."""
+    """Drain _work_q, call the Unsloth LLM for each item, log results."""
     while True:
         try:
             item = _work_q.get(timeout=1.0)
@@ -599,7 +632,7 @@ def _worker() -> None:
         error      = None
 
         try:
-            result = _call_gemini(llm_payload)
+            result = _call_unsloth(llm_payload)
         except Exception as exc:
             error = str(exc)
             logger.warning("LLM triage failed pid=%d comm=%s: %s", pid, comm, exc)
