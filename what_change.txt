@@ -348,3 +348,77 @@ window aggregation, tune local scoring rules, and integrate the LLM triage pipel
 
 8. tests/evaluate.py:
    - Added `"local_reasons"` to `KEYS["reasons"]`.
+
+
+===============================================================================
+Date: 2026-10-27  (Tuesday)
+Title: LLM Triage Resilience, Unsloth REST API Integration & Monitor Fixes
+===============================================================================
+
+1. PROBLEMS SOLVED
+===============================================================================
+• Problem 1: Root / Sudo Execution Missing `openai` Package
+  - Issue: `sudo python3 src/monitor.py` runs with root privileges. Root's environment
+    did not have the `openai` package installed (which was only in the user's local site-packages),
+    causing all LLM triage attempts to fail immediately with `RuntimeError: openai package not installed`.
+  - Symptom: Every triage record in `triage.jsonl` logged `llm_score: null` with ~1ms latency,
+    resulting in 0/7 malicious detection in evaluation.
+  - Solution: Replaced the external `openai` SDK call in `_call_unsloth` with a zero-dependency
+    standard-library `urllib.request` client that sends OpenAI-compatible JSON POST requests directly
+    to the Unsloth server (`http://192.168.56.1:8888/v1/chat/completions`). Supported both `UNSLOTH_*`
+    and `TRIAGE_LLM_*` environment variables.
+
+• Problem 2: Worker Thread Termination on Alert Printing (`KeyError: "'━' * 66"`)
+  - Issue: In `_print_alert()`, a string containing `"{bold}{'━' * 66}{reset}"` was processed
+    with `.format()`, which treated `{'━' * 66}` as a formatting key and raised `KeyError`.
+  - Symptom: After successfully logging the very first alert (e.g. reverse shell), the background
+    worker thread crashed and terminated, leaving all subsequent attack scenarios unprocessed.
+  - Solution: Converted `_print_alert()` to use standard Python f-strings and wrapped the worker
+    queue consumer in a `try...except...finally` block to guarantee the worker thread never terminates.
+
+• Problem 3: Malformed Model Outputs & Token Overhead
+  - Issue:
+      a. Prompting with full raw JSON dictionaries caused large prompts (530+ tokens) and high
+         latency (~13.6 seconds per inference).
+      b. The fine-tuned Llama-3.2-1B model occasionally stopped before closing braces or produced
+         trailing commas before `}` (e.g. `..., }`), which caused standard `json.loads` to fail.
+  - Solution:
+      a. Added `_format_window_text()` to format event windows as compact, human-readable text,
+         reducing prompt tokens to ~150-200 and cutting latency from 13.6s to ~6.5s.
+      b. Implemented `parse_first_json()` with trailing comma stripping and automatic brace
+         closure using `json.JSONDecoder().raw_decode()`.
+
+• Problem 4: Starvation of Process-Level Triage on EXEC Bursts
+  - Issue: When `ppid_exec_count >= 15`, `print_process_event` exclusively submitted `ev.ppid`
+    (the parent test runner shell), skipping `llm_triage.submit(ev.pid, window)`. If the parent
+    was rate-limited, individual attack processes (`xmrig`, `/tmp/payload_atk`, etc.) were completely
+    ignored.
+  - Solution: Updated `print_process_event` to always submit `ev.pid` for every executed binary,
+    while additionally evaluating the parent burst window if `ppid_exec_count >= 15`.
+
+• Problem 5: Python 3 Bytes Indexing Type Mismatch in Keystroke & Noise Decoders
+  - Issue: `ord(raw[i])` was called on elements of `raw: bytes`. In Python 3, indexing `bytes`
+    already returns an `int`, raising type-checker errors and runtime `TypeError`.
+  - Solution: Removed redundant `ord()` calls in `decode_keystrokes()` and `is_noise_key()`,
+    using direct integer values.
+
+===============================================================================
+2. UPDATED FILES
+===============================================================================
+1. src/llm_triage.py:
+   - Added `TRIAGE_LLM_URL`, `TRIAGE_LLM_KEY`, `TRIAGE_LLM_MODEL` config support.
+   - Replaced `openai` SDK requirement with standard-library `urllib.request` REST client.
+   - Added compact `_format_window_text` prompt formatter.
+   - Added resilient `parse_first_json` parser with trailing comma and brace recovery.
+   - Fixed `KeyError` in `_print_alert` by converting to f-strings.
+   - Protected background `_worker` thread against unexpected exceptions.
+
+2. src/monitor.py:
+   - Fixed bytes indexing in `is_noise_key` and `decode_keystrokes`.
+   - Updated `_humanize_bytes(n: float)` type signature.
+   - Updated startup banners to reference `UNSLOTH_*` variables.
+   - Updated `EXEC` handling to always submit `ev.pid` for triage alongside parent burst aggregation.
+
+3. what_change.txt:
+   - Documented the LLM triage and monitor bug fixes.
+

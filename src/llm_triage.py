@@ -113,19 +113,21 @@ SCORE_THRESHOLD = int(os.environ.get(
 ))
 # ── Unsloth fine-tuned model (OpenAI-compatible endpoint) ────────────────────
 UNSLOTH_BASE_URL = os.environ.get(
-    "UNSLOTH_BASE_URL", "http://192.168.56.1:8888/v1"
+    "TRIAGE_LLM_URL",
+    os.environ.get("UNSLOTH_BASE_URL", "http://192.168.56.1:8888/v1"),
 )
 UNSLOTH_API_KEY  = os.environ.get(
-    "UNSLOTH_API_KEY", "sk-unsloth-19a0b024b41579f11895795629e60e71"
+    "TRIAGE_LLM_KEY",
+    os.environ.get("UNSLOTH_API_KEY", "sk-unsloth-19a0b024b41579f11895795629e60e71"),
 )
 UNSLOTH_MODEL    = os.environ.get(
-    "UNSLOTH_MODEL",
-    "unsloth_Llama-3.2-1B-Instruct__project-ai-ebpf_1792993438",
+    "TRIAGE_LLM_MODEL",
+    os.environ.get("UNSLOTH_MODEL", "unsloth_Llama-3.2-1B-Instruct__project-ai-ebpf_1792993438"),
 )
 
-# ── [COMMENTED OUT] Gemini config ────────────────────────────────────────────
-# GEMINI_MODEL    = "gemini-2.5-flash"
-# GEMINI_API_KEY  = os.environ.get("GEMINI_API_KEY", "")
+# ── Backwards-compatibility aliases (formerly Gemini) ────────────────────────
+GEMINI_MODEL    = UNSLOTH_MODEL
+GEMINI_API_KEY  = UNSLOTH_API_KEY
 
 TRIAGE_LOG      = os.environ.get(
     "TRIAGE_LOG",
@@ -474,18 +476,61 @@ _SYSTEM_PROMPT = (
 )
 
 
-def _extract_json(text: str) -> dict:
-    """Parse JSON from model output; handles accidental markdown fences."""
+def parse_first_json(text: str) -> dict:
+    """
+    Takes the first complete JSON object and ignores any trailing text the model adds.
+    Also handles trailing commas before closing braces and unclosed JSON objects.
+    """
     text = text.strip()
-    text = re.sub(r"^```(?:json)?\s*", "", text)
-    text = re.sub(r"\s*```$", "", text)
+    idx = text.find("{")
+    if idx == -1:
+        raise ValueError(f"No JSON in: {text[:200]}")
+    s = text[idx:]
+    # Fix trailing commas before closing braces (e.g. ', }' or ',  }')
+    s = re.sub(r",\s*}", "}", s)
+    # If unclosed, close it
+    if not s.rstrip().endswith("}"):
+        s = s.rstrip().rstrip(",") + "}"
     try:
-        return json.loads(text)
+        obj, _ = json.JSONDecoder().raw_decode(s)
+        return obj
     except json.JSONDecodeError:
         m = re.search(r"\{.*\}", text, re.DOTALL)
         if m:
-            return json.loads(m.group())
+            clean = re.sub(r",\s*}", "}", m.group())
+            return json.loads(clean)
         raise
+
+
+def _extract_json(text: str) -> dict:
+    return parse_first_json(text)
+
+
+def _format_window_text(payload: dict) -> str:
+    pid = payload.get("pid", "?")
+    comm = payload.get("comm", "unknown")
+    cid = payload.get("container_id", "host")
+    score = payload.get("score", 0)
+    reasons = payload.get("reasons", [])
+    window = payload.get("window", [])
+
+    lines = [
+        f"Process: {comm} (PID {pid}, container: {cid})",
+        f"Local rule engine score: {score}/100",
+        f"Triggers: {'; '.join(reasons) if reasons else 'none'}",
+        "Events:",
+    ]
+    for ev in window[-15:]:
+        etype = ev.get("event_type", "?")
+        if etype == "EXEC":
+            lines.append(f"  EXEC {ev.get('filename') or ''} argv={ev.get('argv') or ''}")
+        elif etype == "OPEN":
+            lines.append(f"  OPEN {ev.get('filename') or ''}")
+        elif etype in ("NET_TCP", "NET"):
+            lines.append(f"  NET connect {ev.get('dst_ip')}:{ev.get('dst_port')}")
+        else:
+            lines.append(f"  {etype} {ev.get('comm', '')}")
+    return "\n".join(lines)
 
 
 # ── Unsloth fine-tuned LLM call (OpenAI-compatible endpoint) ──────────────────
@@ -493,38 +538,46 @@ def _extract_json(text: str) -> dict:
 def _call_unsloth(payload: dict) -> dict:
     """
     Send *payload* to the fine-tuned Unsloth model via an OpenAI-compatible
-    REST endpoint.  Returns a result dict with keys:
+    REST endpoint using direct urllib requests. Returns a result dict with keys:
         threat_score, category, explanation,
         _prompt_tokens, _output_tokens
-    Raises RuntimeError when the openai package is unavailable or the call fails.
     """
-    if _OpenAI is None:
-        raise RuntimeError(
-            "openai package not installed -- run: pip install openai"
-        )
-
-    client = _OpenAI(
-        base_url=UNSLOTH_BASE_URL,
-        api_key=UNSLOTH_API_KEY,
-        timeout=30,
+    instruction = (
+        "You are an expert SOC triage analyst reviewing Linux eBPF telemetry.\n"
+        "Analyze this process event window and assess if it is malicious or benign.\n"
+        "Respond ONLY with a valid JSON object:\n"
+        "{\n"
+        '  "threat_score": <integer 0-100>,\n'
+        '  "category": "<one of: benign | recon | reverse_shell | privilege_escalation | '
+        'lateral_movement | data_exfiltration | ransomware | cryptominer | persistence>",\n'
+        '  "explanation": "<max 120 words, plain English, suitable for a SOC analyst>"\n'
+        "}"
     )
+    window_text = _format_window_text(payload)
 
-    resp = client.chat.completions.create(
-        model=UNSLOTH_MODEL,
-        messages=[
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user",   "content": json.dumps(payload, default=str)},
-        ],
-        temperature=0.2,
-        max_tokens=350,
-    )
+    url = UNSLOTH_BASE_URL if UNSLOTH_BASE_URL.endswith("/chat/completions") else f"{UNSLOTH_BASE_URL.rstrip('/')}/chat/completions"
+    body = json.dumps({
+        "model": UNSLOTH_MODEL,
+        "messages": [{"role": "user", "content": instruction + "\n\n" + window_text}],
+        "temperature": 0.1,
+        "max_tokens": 450,
+    }).encode("utf-8")
 
-    text  = resp.choices[0].message.content or ""
-    usage = resp.usage  # CompletionUsage object (may be None)
+    headers = {"Content-Type": "application/json"}
+    if UNSLOTH_API_KEY:
+        headers["Authorization"] = f"Bearer {UNSLOTH_API_KEY}"
 
-    result = _extract_json(text)
-    result["_prompt_tokens"] = getattr(usage, "prompt_tokens",     0) if usage else 0
-    result["_output_tokens"] = getattr(usage, "completion_tokens", 0) if usage else 0
+    req = urllib.request.Request(url, data=body, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = json.load(r)
+
+    choices = data.get("choices") or []
+    text = choices[0]["message"]["content"] if choices else ""
+    usage = data.get("usage", {})
+
+    result = parse_first_json(text)
+    result["_prompt_tokens"] = usage.get("prompt_tokens", 0)
+    result["_output_tokens"] = usage.get("completion_tokens", 0)
     return result
 
 
@@ -576,21 +629,15 @@ def _print_alert(entry: dict) -> None:
     p_tok       = entry.get("prompt_tokens") or 0
     o_tok       = entry.get("output_tokens") or 0
 
+    bar = "━" * 66
     print(
-        "\n{bold}{'━' * 66}{reset}\n"
-        "{color}{bold}THREAT ALERT  local={loc}/100  llm={llm}/100  [{cat}]{reset}\n"
-        "   PID={pid}  comm={comm}  container={cid}\n"
-        "   {cyan}Triggers:{reset} {reasons}\n"
-        "   {dim}{explanation}{reset}\n"
-        "   {dim}LLM latency={latency:.0f} ms  tokens={ptok}+{otok}{reset}\n"
-        "{color}{bold}{'━' * 66}{reset}\n".format(
-            bold=BOLD, reset=RESET, color=color, dim=DIM, cyan=CYAN,
-            loc=loc_score, llm=llm_score, cat=category,
-            pid=entry.get("pid"), comm=entry.get("comm"),
-            cid=entry.get("container_id"),
-            reasons=reasons_str, explanation=explanation,
-            latency=latency, ptok=p_tok, otok=o_tok,
-        )
+        f"\n{BOLD}{bar}{RESET}\n"
+        f"{color}{BOLD}THREAT ALERT  local={loc_score}/100  llm={llm_score}/100  [{category}]{RESET}\n"
+        f"   PID={entry.get('pid')}  comm={entry.get('comm')}  container={entry.get('container_id')}\n"
+        f"   {CYAN}Triggers:{RESET} {reasons_str}\n"
+        f"   {DIM}{explanation}{RESET}\n"
+        f"   {DIM}LLM latency={latency:.0f} ms  tokens={p_tok}+{o_tok}{RESET}\n"
+        f"{color}{BOLD}{bar}{RESET}\n"
     )
 
 
@@ -609,69 +656,71 @@ def _worker() -> None:
         except queue.Empty:
             continue
 
-        pid, window, local_score, reasons = item
-        latest       = window[-1] if window else {}
-        comm         = (latest.get("comm") or "unknown").strip()
-        container_id = latest.get("container_id") or "host"
-
-        # Send only last 20 events to keep token cost low
-        compact = window[-20:]
-
-        llm_payload = {
-            "pid":          pid,
-            "comm":         comm,
-            "container_id": container_id,
-            "score":        local_score,
-            "reasons":      reasons,
-            "window":       compact,
-        }
-
-        ts_call    = datetime.now(timezone.utc).isoformat()
-        t0         = time.perf_counter()
-        result     = {}
-        error      = None
-
         try:
-            result = _call_unsloth(llm_payload)
-        except Exception as exc:
-            error = str(exc)
-            logger.warning("LLM triage failed pid=%d comm=%s: %s", pid, comm, exc)
+            pid, window, local_score, reasons = item
+            latest       = window[-1] if window else {}
+            comm         = (latest.get("comm") or "unknown").strip()
+            container_id = latest.get("container_id") or "host"
 
-        latency_ms = (time.perf_counter() - t0) * 1000
+            # Send only last 20 events to keep token cost low
+            compact = window[-20:]
 
-        log_entry = {
-            "ts":            ts_call,
-            "pid":           pid,
-            "comm":          comm,
-            "container_id":  container_id,
-            "local_score":   local_score,
-            "local_reasons": reasons,
-            "llm_score":     result.get("threat_score"),
-            "category":      result.get("category"),
-            "explanation":   result.get("explanation"),
-            "latency_ms":    round(latency_ms, 2),
-            "prompt_tokens": result.get("_prompt_tokens", 0),
-            "output_tokens": result.get("_output_tokens", 0),
-            "error":         error,
-        }
+            llm_payload = {
+                "pid":          pid,
+                "comm":         comm,
+                "container_id": container_id,
+                "score":        local_score,
+                "reasons":      reasons,
+                "window":       compact,
+            }
 
-        _write_log(log_entry)
+            ts_call    = datetime.now(timezone.utc).isoformat()
+            t0         = time.perf_counter()
+            result     = {}
+            error      = None
 
-        if not error:
-            _print_alert(log_entry)
-        else:
-            print(
-                "\n\033[93mLOCAL ALERT (LLM failed) "
-                "pid={} comm={} score={}/100\033[0m\n"
-                "   {}\n"
-                "   Error: {}\n".format(
-                    pid, comm, local_score,
-                    "; ".join(reasons),
-                    error,
+            try:
+                result = _call_unsloth(llm_payload)
+            except Exception as exc:
+                error = str(exc)
+                logger.warning("LLM triage failed pid=%d comm=%s: %s", pid, comm, exc)
+
+            latency_ms = (time.perf_counter() - t0) * 1000
+
+            log_entry = {
+                "ts":            ts_call,
+                "pid":           pid,
+                "comm":          comm,
+                "container_id":  container_id,
+                "local_score":   local_score,
+                "local_reasons": reasons,
+                "llm_score":     result.get("threat_score"),
+                "category":      result.get("category"),
+                "explanation":   result.get("explanation"),
+                "latency_ms":    round(latency_ms, 2),
+                "prompt_tokens": result.get("_prompt_tokens", 0),
+                "output_tokens": result.get("_output_tokens", 0),
+                "error":         error,
+            }
+
+            _write_log(log_entry)
+
+            if not error:
+                try:
+                    _print_alert(log_entry)
+                except Exception as p_exc:
+                    logger.warning("Failed to print alert: %s", p_exc)
+            else:
+                print(
+                    "\n\033[93mLOCAL ALERT (LLM failed) "
+                    f"pid={pid} comm={comm} score={local_score}/100\033[0m\n"
+                    f"   {'; '.join(reasons)}\n"
+                    f"   Error: {error}\n"
                 )
-            )
-
-        _work_q.task_done()
+        except Exception as exc:
+            logger.exception("Unexpected error in LLM triage worker: %s", exc)
+        finally:
+            _work_q.task_done()
 
 
 # ── public API ────────────────────────────────────────────────────────────────
@@ -690,7 +739,7 @@ def start() -> None:
         _started = True
         logger.info(
             "llm_triage started -- model=%s threshold=%d rate_limit=%ds",
-            GEMINI_MODEL, SCORE_THRESHOLD, RATE_LIMIT_S,
+            UNSLOTH_MODEL, SCORE_THRESHOLD, RATE_LIMIT_S,
         )
 
 

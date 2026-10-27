@@ -86,12 +86,12 @@ print(f"[+] Event store ready → {event_store.DB_PATH}")
 llm_triage.start()
 print(
     f"[+] LLM triage started  "
-    f"model={llm_triage.GEMINI_MODEL}  "
+    f"model={llm_triage.UNSLOTH_MODEL}  "
     f"threshold={llm_triage.SCORE_THRESHOLD}  "
     f"rate_limit={llm_triage.RATE_LIMIT_S}s"
 )
-if not llm_triage.GEMINI_API_KEY:
-    print("[!] GEMINI_API_KEY not set — local scorer active, LLM calls will fail")
+if not llm_triage.UNSLOTH_API_KEY:
+    print("[!] UNSLOTH_API_KEY not set — local scorer active, LLM calls will fail")
 
 
 # ─────────────────────────────────────────
@@ -527,7 +527,7 @@ def _ip_str(ip_int: int) -> str:
     return socket.inet_ntoa(struct.pack("!I", ip_int))
 
 
-def _humanize_bytes(n: int) -> str:
+def _humanize_bytes(n: float) -> str:
     """Format byte count as human-readable string."""
     for unit in ("B", "KB", "MB", "GB"):
         if n < 1024:
@@ -801,8 +801,7 @@ def is_noise_key(pid: int, comm: str, raw: bytes, count: int) -> bool:
         return True
 
     has_real = any(
-        0x21 <= (v if isinstance(v, int) else ord(v)) <= 0x7e
-        or (v if isinstance(v, int) else ord(v)) in (0x0a, 0x0d, 0x7f, 0x03, 0x09)
+        0x21 <= v <= 0x7e or v in (0x0a, 0x0d, 0x7f, 0x03, 0x09)
         for v in raw[:count]
     )
     return not has_real
@@ -816,13 +815,13 @@ def decode_keystrokes(raw: bytes, count: int) -> str:
     out = ""
     i = 0
     while i < count:
-        bv = raw[i] if isinstance(raw[i], int) else ord(raw[i])
+        bv = raw[i]
 
         if bv == 0x1b:
             i += 1
             seq = ""
             while i < count:
-                nb = raw[i] if isinstance(raw[i], int) else ord(raw[i])
+                nb = raw[i]
                 i += 1
                 seq += chr(nb)
                 if 0x40 <= nb <= 0x7e:
@@ -963,12 +962,12 @@ def print_process_event(cpu, data, size):
     # ── Step 4: triage on EXEC and OPEN ─────────────────────────
     if etype == "EXEC":
         window = event_store.get_window(ev.pid)
-        ppid_window = event_store.get_ppid_window(ev.ppid) if ev.ppid > 1 else []
-        ppid_exec_count = sum(1 for e in ppid_window if e.get("event_type") == "EXEC")
-        if ppid_exec_count >= 15:
-            llm_triage.submit(ev.ppid, ppid_window)
-        else:
-            llm_triage.submit(ev.pid, window)
+        llm_triage.submit(ev.pid, window)
+        if ev.ppid > 1:
+            ppid_window = event_store.get_ppid_window(ev.ppid)
+            ppid_exec_count = sum(1 for e in ppid_window if e.get("event_type") == "EXEC")
+            if ppid_exec_count >= 15:
+                llm_triage.submit(ev.ppid, ppid_window)
     elif etype == "OPEN":
         window = event_store.get_window(ev.pid)
         open_count = sum(1 for e in window if e.get("event_type") == "OPEN")
