@@ -19,3 +19,8 @@ triage.jsonl
 # Evaluation run outputs
 scenarios.jsonl
 results.csv
+# Overhead measurement outputs (Step 8)
+overhead.json
+overhead.json.tmp
+overhead_runs.jsonl
+overhead_report.md

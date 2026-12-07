@@ -51,8 +51,9 @@ from typing import Optional
 
 try:
     import event_store
+    import perf_metrics
 except ImportError:
-    from . import event_store
+    from . import event_store, perf_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -506,6 +507,40 @@ def _extract_json(text: str) -> dict:
     return parse_first_json(text)
 
 
+# File opens that every process does on startup (dynamic loader, locale,
+# /dev/null).  They carry no signal and, in a 15-event prompt, push the
+# EXEC / NET events that do out of view.
+_ROUTINE_OPEN_PREFIXES = (
+    "/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/",
+    "/etc/ld.so.cache", "/usr/share/locale", "/usr/lib/locale",
+    "/etc/locale.alias", "/usr/share/zoneinfo", "/dev/null", "/dev/tty",
+    "/proc/self/", "/sys/devices/system/cpu",
+)
+PROMPT_MAX_EVENTS = 15
+
+
+def _select_prompt_events(window: list, limit: int = PROMPT_MAX_EVENTS) -> list:
+    """Pick up to *limit* events for the prompt, in time order.
+
+    EXEC and NET events are always preferred; remaining slots go to the most
+    recent non-routine OPEN / other events.
+    """
+    key, rest = [], []
+    for i, ev in enumerate(window):
+        et = ev.get("event_type")
+        if et in ("EXEC", "NET_TCP", "NET"):
+            key.append(i)
+        elif et == "OPEN":
+            fname = (ev.get("filename") or "")
+            if not fname.startswith(_ROUTINE_OPEN_PREFIXES):
+                rest.append(i)
+        elif et not in ("FORK", "EXIT"):
+            rest.append(i)
+    chosen = key[-limit:]
+    chosen += rest[-(limit - len(chosen)):] if len(chosen) < limit else []
+    return [window[i] for i in sorted(chosen)]
+
+
 def _format_window_text(payload: dict) -> str:
     pid = payload.get("pid", "?")
     comm = payload.get("comm", "unknown")
@@ -520,7 +555,7 @@ def _format_window_text(payload: dict) -> str:
         f"Triggers: {'; '.join(reasons) if reasons else 'none'}",
         "Events:",
     ]
-    for ev in window[-15:]:
+    for ev in _select_prompt_events(window):
         etype = ev.get("event_type", "?")
         if etype == "EXEC":
             lines.append(f"  EXEC {ev.get('filename') or ''} argv={ev.get('argv') or ''}")
@@ -657,7 +692,8 @@ def _worker() -> None:
             continue
 
         try:
-            pid, window, local_score, reasons = item
+            pid, window, local_score, reasons, t_submit = item
+            t_dequeue  = perf_metrics.now_ns()
             latest       = window[-1] if window else {}
             comm         = (latest.get("comm") or "unknown").strip()
             container_id = latest.get("container_id") or "host"
@@ -686,6 +722,17 @@ def _worker() -> None:
                 logger.warning("LLM triage failed pid=%d comm=%s: %s", pid, comm, exc)
 
             latency_ms = (time.perf_counter() - t0) * 1000
+            t_verdict  = perf_metrics.now_ns()
+
+            # Step 8 latency: kernel capture of the triggering event -> verdict
+            t_capture  = latest.get("ts_kernel_ns") or 0
+            queue_ms   = (t_dequeue - t_submit) / 1e6
+            e2e_ms     = (t_verdict - t_capture) / 1e6 if t_capture else None
+            perf_metrics.record("triage_queue", t_dequeue - t_submit)
+            if not error:
+                perf_metrics.record("llm_call", t_verdict - t_dequeue)
+                if t_capture:
+                    perf_metrics.record("capture_to_verdict", t_verdict - t_capture)
 
             log_entry = {
                 "ts":            ts_call,
@@ -698,6 +745,8 @@ def _worker() -> None:
                 "category":      result.get("category"),
                 "explanation":   result.get("explanation"),
                 "latency_ms":    round(latency_ms, 2),
+                "queue_ms":      round(queue_ms, 2),
+                "e2e_ms":        round(e2e_ms, 2) if e2e_ms is not None else None,
                 "prompt_tokens": result.get("_prompt_tokens", 0),
                 "output_tokens": result.get("_output_tokens", 0),
                 "error":         error,
@@ -760,7 +809,9 @@ def submit(pid: int, window: list) -> None:
         return
 
     try:
-        _work_q.put_nowait((pid, list(window), local_score, reasons))
+        _work_q.put_nowait(
+            (pid, list(window), local_score, reasons, perf_metrics.now_ns())
+        )
     except queue.Full:
         logger.warning(
             "triage queue full -- alert dropped for pid=%d score=%d",

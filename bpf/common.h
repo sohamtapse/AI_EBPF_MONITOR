@@ -54,11 +54,12 @@ struct event {
     char argv[ARGV_BUF_SZ];
     u32  open_flags;                /* O_WRONLY/O_RDWR/O_CREAT etc. (OPEN only) */
     u32  _pad2;                     /* keep struct size a multiple of 8 bytes   */
+    u64  ts_ns;                     /* bpf_ktime_get_ns() at capture (CLOCK_MONOTONIC) */
 };
 
 BPF_PERF_OUTPUT(events);
 
-/* Per-CPU scratch buffer for struct event (560 B > 512 B BPF stack limit).
+/* Per-CPU scratch buffer for struct event (576 B > 512 B BPF stack limit).
  * Each probe function does: u32 zero=0; struct event *e=event_heap.lookup(&zero);
  * then __builtin_memset(e,0,sizeof(*e)) before use.                          */
 BPF_PERCPU_ARRAY(event_heap, struct event, 1);
@@ -78,6 +79,8 @@ struct net_event {
     char _pad[2];             /* explicit pad to align comm to 4 bytes */
     char comm[TASK_COMM_LEN]; /* 16 bytes */
     char type[16];            /* "NET_TCP" */
+    u32  _pad2;               /* explicit pad so ts_ns is 8-byte aligned */
+    u64  ts_ns;               /* bpf_ktime_get_ns() at capture (CLOCK_MONOTONIC) */
 };
 
 BPF_PERF_OUTPUT(net_events);

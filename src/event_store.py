@@ -43,6 +43,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -56,9 +57,18 @@ DB_PATH      = os.path.join(
 )
 WINDOW_SIZE  = 50   # events kept per pid in the rolling window
 
+# Commit batching: one fsync-ish commit per event caps throughput at a few
+# thousand events/s and makes the kernel ring buffers overflow during bursts.
+# Rows are committed when COMMIT_EVERY_N are pending or COMMIT_EVERY_S has
+# passed; monitor.py also calls flush() after every perf-buffer poll.
+COMMIT_EVERY_N = 256
+COMMIT_EVERY_S = 0.1
+
 # ── SQLite connection (per-thread) ────────────────────────────────────────────
 
 _local = threading.local()
+_pending = 0
+_last_commit = 0.0
 _db_init_lock = threading.Lock()
 _db_initialized = False
 
@@ -231,6 +241,7 @@ def build_net_event(
         "cgroup_id":    cgroup_id,
         "filename":     None,
         "argv":         argv or None,
+        "open_flags":   0,
         "dst_ip":       dst_ip,
         "dst_port":     dst_port,
         "hostname":     hostname or None,
@@ -262,13 +273,28 @@ def persist(event: dict) -> None:
             """,
             event,
         )
-        conn.commit()
+        global _pending
+        _pending += 1
+        if _pending >= COMMIT_EVERY_N or time.monotonic() - _last_commit >= COMMIT_EVERY_S:
+            flush()
     except Exception as exc:
         logger.warning("event_store.persist failed: %s", exc)
 
     pid = event.get("pid")
     if pid is not None:
         _push_to_window(int(pid), event)
+
+
+def flush() -> None:
+    """Commit pending rows (call from the thread that calls persist())."""
+    global _pending, _last_commit
+    if _pending:
+        try:
+            _get_conn().commit()
+        except Exception as exc:
+            logger.warning("event_store.flush failed: %s", exc)
+        _pending = 0
+    _last_commit = time.monotonic()
 
 
 # ── query helpers (used by dashboard / triage) ────────────────────────────────

@@ -7,7 +7,7 @@
  *   EXIT  → do_exit
  *
  * Stack note:
- *   struct event is 560 bytes > 512-byte BPF stack limit.
+ *   struct event is 576 bytes > 512-byte BPF stack limit.
  *   We use event_heap (BPF_PERCPU_ARRAY) declared in common.h
  *   as a per-CPU scratch buffer and get a pointer from it.
  *   __builtin_memset clears it before each use.
@@ -32,6 +32,7 @@ int trace_exec(struct pt_regs *ctx)
 
     /* ── identity ── */
     u64 pid_tgid = bpf_get_current_pid_tgid();
+    e->ts_ns     = bpf_ktime_get_ns();
     e->pid       = pid_tgid >> 32;
     e->cgroup_id = bpf_get_current_cgroup_id();
 
@@ -73,6 +74,7 @@ int trace_fork(struct pt_regs *ctx)
     __builtin_memset(e, 0, sizeof(*e));
 
     u64 pid_tgid = bpf_get_current_pid_tgid();
+    e->ts_ns     = bpf_ktime_get_ns();
     e->pid       = pid_tgid >> 32;
     e->cgroup_id = bpf_get_current_cgroup_id();
 
@@ -97,6 +99,7 @@ int trace_exit(struct pt_regs *ctx)
     __builtin_memset(e, 0, sizeof(*e));
 
     u64 pid_tgid = bpf_get_current_pid_tgid();
+    e->ts_ns     = bpf_ktime_get_ns();
     e->pid       = pid_tgid >> 32;
     e->ppid      = 0;
     e->cgroup_id = bpf_get_current_cgroup_id();

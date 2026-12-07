@@ -142,6 +142,7 @@ parse_skb(struct sk_buff *skb, struct pkt_event *e, u8 dir)
 int trace_tcp_connect(struct pt_regs *ctx)
 {
     struct net_event e = {};
+    e.ts_ns = bpf_ktime_get_ns();
 
     u64 pid_tgid = bpf_get_current_pid_tgid();
     e.pid        = pid_tgid >> 32;

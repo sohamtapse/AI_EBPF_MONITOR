@@ -3,6 +3,7 @@
 from bcc import BPF
 import os
 import sys
+import signal
 import ctypes
 import socket
 import struct
@@ -18,7 +19,8 @@ from datetime import datetime
 # ─── Step 2 + 3 + 4 pipeline ────────────────────────────────────
 import container_map   # cgroup_id → container_id resolution
 import event_store     # canonical dict + SQLite + rolling windows
-import llm_triage      # weighted scorer + Gemini LLM triage
+import llm_triage      # weighted scorer + fine-tuned LLM triage
+import perf_metrics    # Step 8: pipeline latency + overhead accounting
 # ─────────────────────────────────────────────────────────────────
 
 
@@ -69,7 +71,10 @@ print("[*] Assembling BPF modules…")
 bpf_text = assemble_bpf()
 
 print("[*] Compiling BPF program…")
-b = BPF(text=bpf_text)
+# do_sys_openat2 takes a struct open_how *; legacy do_sys_open takes int flags.
+with open("/proc/kallsyms") as _ks:
+    _has_openat2 = any(l.rstrip().endswith(" do_sys_openat2") for l in _ks)
+b = BPF(text=bpf_text, cflags=[] if _has_openat2 else ["-DOPEN_LEGACY"])
 print("[*] BPF program loaded\n")
 
 # ── Step 2: start container identity resolution ───────────────────
@@ -390,18 +395,14 @@ else:
     print("[-] NET_TCP → tcp_v4_connect not found")
 
 # ── PACKET TELEMETRY (TX / RX) ──
+# net_monitor.c uses TRACEPOINT_PROBE(net, ...), which BCC attaches
+# automatically when BPF() is constructed.  Here we only verify it did.
 _tp_attached = []
-try:
-    b.attach_tracepoint(tp="net:net_dev_xmit",       fn_name="trace_pkt_tx")
-    _tp_attached.append("net:net_dev_xmit (TX)")
-except Exception as _e:
-    print(f"[!] PKT_TX tracepoint unavailable: {_e}")
-
-try:
-    b.attach_tracepoint(tp="net:netif_receive_skb",   fn_name="trace_pkt_rx")
-    _tp_attached.append("net:netif_receive_skb (RX)")
-except Exception as _e:
-    print(f"[!] PKT_RX tracepoint unavailable: {_e}")
+for _tp, _label in ((b"net:net_dev_xmit", "TX"), (b"net:netif_receive_skb", "RX")):
+    if _tp in b.tracepoint_fds:
+        _tp_attached.append(f"{_tp.decode()} ({_label})")
+    else:
+        print(f"[!] PKT_{_label} tracepoint {_tp.decode()} not attached")
 
 if _tp_attached:
     attached["PKT"] = ", ".join(_tp_attached)
@@ -443,9 +444,12 @@ class Event(ctypes.Structure):
         ("comm",       ctypes.c_char * TASK_COMM_LEN),
         ("type",       ctypes.c_char * 16),
         ("filename",   ctypes.c_char * FNAME_BUF_SZ),
-        ("argv",       ctypes.c_char * ARGV_BUF_SZ),
+        # c_ubyte, not c_char: ctypes truncates c_char arrays at the first NUL,
+        # and argv is NUL-separated, so c_char would only ever yield argv[0].
+        ("argv",       ctypes.c_ubyte * ARGV_BUF_SZ),
         ("open_flags", ctypes.c_uint32),  # O_WRONLY/O_RDWR/O_CREAT (OPEN only)
         ("_pad2",      ctypes.c_uint32),  # alignment pad
+        ("ts_ns",      ctypes.c_uint64),  # bpf_ktime_get_ns() at capture
     ]
 
 
@@ -472,6 +476,8 @@ class NetEvent(ctypes.Structure):
         ("_pad",      ctypes.c_uint8 * 2),# explicit pad to align comm
         ("comm",      ctypes.c_char * TASK_COMM_LEN),
         ("type",      ctypes.c_char * 16),
+        ("_pad2",     ctypes.c_uint32),
+        ("ts_ns",     ctypes.c_uint64),   # bpf_ktime_get_ns() at capture
     ]
 
 
@@ -676,6 +682,7 @@ _net_telemetry: "NetTelemetry | None" = None
 def print_pkt_event(cpu, data, size):
     """perf buffer callback for pkt_events — feeds the NetTelemetry aggregator."""
     global _net_telemetry
+    perf_metrics.count_received("pkt_events")
     if _net_telemetry is None:
         return
     ev = ctypes.cast(data, ctypes.POINTER(PktEvent)).contents
@@ -900,7 +907,10 @@ def fmt_cgroup(cgroup_id: int) -> str:
 
 def print_process_event(cpu, data, size):
     """Handle events from the `events` perf buffer (EXEC/FORK/EXIT/OPEN)."""
+    t_recv = perf_metrics.now_ns()
     ev    = ctypes.cast(data, ctypes.POINTER(Event)).contents
+    perf_metrics.count_received("events")
+    perf_metrics.record("capture_to_recv", t_recv - ev.ts_ns)
     etype = ev.type.decode(errors="replace").rstrip("\x00")
     comm  = ev.comm.decode(errors="replace").rstrip("\x00")
     color = C.get(etype, "")
@@ -957,7 +967,11 @@ def print_process_event(cpu, data, size):
         argv         = argv,
         open_flags   = open_flags_val,
     )
+    event["ts_kernel_ns"] = ev.ts_ns   # kept in the rolling window for e2e latency
     event_store.persist(event)
+    t_stored = perf_metrics.now_ns()
+    perf_metrics.record("recv_to_stored",    t_stored - t_recv)
+    perf_metrics.record("capture_to_stored", t_stored - ev.ts_ns)
 
     # ── Step 4: triage on EXEC and OPEN ─────────────────────────
     if etype == "EXEC":
@@ -988,7 +1002,10 @@ def print_process_event(cpu, data, size):
 
 def print_net_event(cpu, data, size):
     """Handle events from the `net_events` perf buffer (NET_TCP)."""
+    t_recv = perf_metrics.now_ns()
     ev   = ctypes.cast(data, ctypes.POINTER(NetEvent)).contents
+    perf_metrics.count_received("net_events")
+    perf_metrics.record("capture_to_recv", t_recv - ev.ts_ns)
     comm = ev.comm.decode(errors="replace").rstrip("\x00")
 
     # ── Step 2: resolve container identity ───────────────────────
@@ -1078,7 +1095,11 @@ def print_net_event(cpu, data, size):
         hostname     = hostname,
         argv         = argv_display or cmdline or "",
     )
+    event["ts_kernel_ns"] = ev.ts_ns
     event_store.persist(event)
+    t_stored = perf_metrics.now_ns()
+    perf_metrics.record("recv_to_stored",    t_stored - t_recv)
+    perf_metrics.record("capture_to_stored", t_stored - ev.ts_ns)
 
     # ── Step 4: triage on every NET_TCP event ────────────────────
     window = event_store.get_window(ev.pid)
@@ -1111,9 +1132,34 @@ def print_key_event(cpu, data, size):
 #  REGISTER PERF BUFFERS
 # ─────────────────────────────────────────
 
-b["events"].open_perf_buffer(print_process_event, page_cnt=64)
-b["net_events"].open_perf_buffer(print_net_event,     page_cnt=32)
-b["pkt_events"].open_perf_buffer(print_pkt_event,     page_cnt=256)
+# events: 512 pages = 2 MiB/CPU ≈ 3,600 events/CPU of burst headroom (576 B each)
+PERF_PAGES = {"events": 512, "net_events": 256, "pkt_events": 1024}
+
+# Wake userspace once per N events instead of on every event.  Each wakeup
+# is an IPI; measured in this VirtualBox guest, perf_submit costs ~430 µs/event
+# with wakeup=1 vs ~3.4 µs with wakeup=64.  The main loop calls
+# perf_buffer_consume() after every poll timeout, so a partial batch waits at
+# most POLL_TIMEOUT_MS (negligible next to the multi-second LLM verdict).
+PERF_WAKEUP = {"events": 64, "net_events": 16, "pkt_events": 64}
+POLL_TIMEOUT_MS = 50
+
+
+def _lost_cb(name):
+    """Kernel dropped events because the ring buffer was full (userspace too slow)."""
+    def cb(lost):
+        perf_metrics.record_lost(name, lost)
+    return cb
+
+
+b["events"].open_perf_buffer(print_process_event, page_cnt=PERF_PAGES["events"],
+                             lost_cb=_lost_cb("events"),
+                             wakeup_events=PERF_WAKEUP["events"])
+b["net_events"].open_perf_buffer(print_net_event,     page_cnt=PERF_PAGES["net_events"],
+                                 lost_cb=_lost_cb("net_events"),
+                                 wakeup_events=PERF_WAKEUP["net_events"])
+b["pkt_events"].open_perf_buffer(print_pkt_event,     page_cnt=PERF_PAGES["pkt_events"],
+                                 lost_cb=_lost_cb("pkt_events"),
+                                 wakeup_events=PERF_WAKEUP["pkt_events"])
 # b["key_events"].open_perf_buffer(print_key_event,     page_cnt=64)  # temporarily disabled
 
 
@@ -1137,6 +1183,11 @@ _reporter_thread = threading.Thread(
 )
 _reporter_thread.start()
 print(f"[+] Net telemetry reporter started (every {NetTelemetry.REPORT_INTERVAL_S}s)")
+
+# ── Step 8: overhead / latency accounting ──
+perf_metrics.start(PERF_PAGES, b.funcs)
+print(f"[+] Overhead metrics → {os.path.abspath(perf_metrics.SNAPSHOT_PATH)} "
+      f"(every {perf_metrics.SNAPSHOT_INTERVAL_S}s)")
 
 
 # ─────────────────────────────────────────
@@ -1163,9 +1214,20 @@ print(f"\n  \033[93m⚠  KEY events: type in GNOME Terminal, not VS Code\033[0m\
 #  MAIN LOOP
 # ─────────────────────────────────────────
 
-while True:
-    try:
-        b.perf_buffer_poll(timeout=100)
-    except KeyboardInterrupt:
-        print(f"\n{C['DIM']}[*] Stopping…{C['RESET']}")
-        sys.exit(0)
+# Ctrl+C / SIGTERM only set a flag.  Raising KeyboardInterrupt does not work
+# here: it usually fires inside a perf-buffer callback, where ctypes prints
+# "Exception ignored on calling ctypes callback" and keeps going.
+_stop = threading.Event()
+signal.signal(signal.SIGINT,  lambda *_: _stop.set())
+signal.signal(signal.SIGTERM, lambda *_: _stop.set())
+
+while not _stop.is_set():
+    b.perf_buffer_poll(timeout=POLL_TIMEOUT_MS)
+    b.perf_buffer_consume()          # drain partial batches (see PERF_WAKEUP)
+    event_store.flush()
+
+print(f"\n{C['DIM']}[*] Stopping…{C['RESET']}")
+event_store.flush()
+_RDNS_POOL.shutdown(wait=False, cancel_futures=True)
+perf_metrics.write_snapshot()
+sys.exit(0)

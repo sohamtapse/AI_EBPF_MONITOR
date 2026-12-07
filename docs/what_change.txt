@@ -422,3 +422,86 @@ Title: LLM Triage Resilience, Unsloth REST API Integration & Monitor Fixes
 3. what_change.txt:
    - Documented the LLM triage and monitor bug fixes.
 
+
+
+===============================================================================
+Date: 2026-12-07
+Title: Step 8 — Overhead Measurement (probe cost + end-to-end latency)
+===============================================================================
+
+1. Kernel capture timestamp
+   - struct event and struct net_event gain `u64 ts_ns` = bpf_ktime_get_ns()
+     (CLOCK_MONOTONIC, same clock as Python's time.monotonic_ns()).
+     struct event is now 576 bytes, net_event 64 bytes; ctypes mirrors updated
+     and verified byte-for-byte against gcc.
+
+2. src/perf_metrics.py (new)
+   - Records per-event latency stages: capture→recv, recv→stored (SQLite),
+     capture→stored, triage queue wait, LLM call, capture→LLM verdict.
+   - Every 10 s and on exit writes overhead.json: p50/p95/p99/max per stage,
+     monitor CPU% and RSS, perf ring buffer memory, BPF prog id→name map.
+
+3. llm_triage.py
+   - triage.jsonl records gain queue_ms and e2e_ms (kernel capture of the
+     triggering event → LLM verdict).
+
+4. tests/overhead/measure_overhead.py (new)
+   - `run --label baseline|monitored`: stress workload (fork+exec loop,
+     file create/write/read, loopback TCP connects, sysbench cpu if present).
+     With the monitor running and as root it enables kernel.bpf_stats_enabled,
+     diffs `bpftool prog show` for per-probe invocations / ns per run / CPU %,
+     sums BPF map + prog memory, and measures monitor.py CPU and RSS.
+   - `report`: overhead_report.md with throughput slowdown, probe cost,
+     memory, and the latency tables.
+
+5. Fix: build_net_event() lacked open_flags, so every NET_TCP SQLite insert
+   failed silently. NET_TCP events are now stored.
+
+6. Fixes found while testing Step 8 live (2026-12-07)
+   - Open flags were garbage: do_sys_openat2's 3rd arg is a struct open_how *,
+     the probe stored the pointer's low bits.  Now reads how->flags
+     (OPEN_LEGACY build flag for do_sys_open kernels).  Every [w]/[+creat]
+     label and the ransomware write-rate rule depended on this.
+   - EXEC argv only ever contained argv[0]: ctypes c_char arrays stop at the
+     first NUL.  argv is now c_ubyte, so "bash -i >& /dev/tcp/..." arrives whole.
+   - Ctrl+C did not stop the monitor: KeyboardInterrupt fired inside a perf
+     callback and ctypes swallowed it.  SIGINT/SIGTERM now set a stop flag;
+     shutdown flushes SQLite and writes the final overhead.json.
+   - 30 % of process/file events were dropped (ring buffer overflow).
+     SQLite commits are batched (every 256 rows / 100 ms), events buffer is
+     512 pages, and lost events are counted per buffer in overhead.json.
+   - Probe cost: waking userspace on every perf_submit cost ~430 µs/event in
+     this VirtualBox VM (IPI → VM exit).  Wakeups now every 64 events
+     (16 for net_events) + perf_buffer_consume() every 50 ms:
+     trace_open 113 µs → ~7-15 µs, trace_tcp_connect 110 µs → 12 µs.
+   - LLM prompt kept the last 15 raw events, which after a bash start are all
+     library/locale opens; the /dev/tcp EXEC fell out of view.  The prompt now
+     keeps EXEC/NET events first and drops routine loader/locale opens.
+   - "PKT_TX/RX tracepoint unavailable" was a false warning: TRACEPOINT_PROBE
+     is auto-attached by BCC.  The monitor now just verifies the attachment.
+   - Overhead script finds the monitor's BPF programs through
+     /proc/<pid>/fdinfo (bpftool's pids field is empty on this system).
+
+6. Bugs found while testing Step 8 live (as root, kernel 7.0)
+   - OPEN flags were garbage: do_sys_openat2's 3rd arg is a struct open_how *,
+     and the probe stored the pointer's low bits. Now reads how->flags
+     (legacy do_sys_open builds with -DOPEN_LEGACY). Fixes false
+     "high write-open rate" alerts (e.g. `ps` doing "36 writes").
+   - EXEC argv lost all arguments: ctypes c_char arrays stop at the first NUL,
+     so only argv[0] reached Python. argv is now c_ubyte. Reverse-shell argv
+     rules (e.g. `bash -i >& /dev/tcp/...`) can now match.
+   - Ctrl+C did not stop the monitor: KeyboardInterrupt fired inside perf
+     callbacks and ctypes swallowed it. SIGINT/SIGTERM now set a stop flag;
+     shutdown flushes SQLite and writes a final overhead.json.
+   - 30% of process/file events were dropped by the kernel (ring buffer full):
+       * SQLite commits batched (every 256 rows / 100 ms) instead of per event
+       * perf wakeups batched (wakeup_events=64 for events/pkt_events, drained
+         by perf_buffer_consume() each 50 ms poll). Measured in this VM:
+         perf_submit cost 427 µs/event with per-event wakeup vs 3.4 µs.
+       * ring buffers: events 64->512, net_events 32->256, pkt_events 256->1024 pages
+     Result under the stress workload: 0 events lost on all buffers.
+   - Packet tracepoints: removed the attach calls for non-existent trace_pkt_tx/rx
+     (BCC auto-attaches TRACEPOINT_PROBE); startup now reports them correctly.
+   - LLM prompt now keeps EXEC/NET events and drops loader/locale opens, so the
+     triggering command is no longer pushed out of the 15-event window.
+   - Lost-event counts per buffer are recorded in overhead.json (event_loss).

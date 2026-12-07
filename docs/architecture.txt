@@ -39,10 +39,25 @@ ai-ebpf-monitor/
 │   │                    # packet telemetry.
 │   └── key_monitor.c    # eBPF kprobe for TTY keystrokes (currently disabled).
 ├── src/
-│   └── monitor.py       # Python loader, BCC compilation, ctypes struct definitions,
-│                        # 3-layer DNS resolution, telemetry aggregator, and CLI output.
-├── what_change.txt      # Project changelog and development history.
-└── architecture.txt     # System architecture & implementation reference (this file).
+│   ├── monitor.py       # Python loader, BCC compilation, ctypes struct definitions,
+│   │                    # 3-layer DNS resolution, telemetry aggregator, and CLI output.
+│   ├── container_map.py # cgroup_id → Docker container ID resolution.
+│   ├── event_store.py   # SQLite persistence (events.db) + per-PID rolling windows.
+│   ├── llm_triage.py    # Rule-based scorer + fine-tuned LLM triage (Unsloth).
+│   ├── perf_metrics.py  # Pipeline latency (capture→SQLite→LLM) + monitor CPU/RSS → overhead.json.
+│   └── rules.json       # Detection rules and scoring weights.
+├── tests/
+│   ├── attack_scenarios/run_scenarios.sh  # Harmless attack/benign simulations.
+│   ├── evaluate.py      # Joins scenarios.jsonl + triage.jsonl → results.csv.
+│   └── overhead/measure_overhead.py  # Stress workload, probe cost, overhead report.
+├── docs/
+│   ├── architecture.txt # System architecture & implementation reference (this file).
+│   ├── proposed_work_and_modules.txt  # Proposed work, diagrams.
+│   └── what_change.txt  # Project changelog and development history.
+├── plain.txt            # Original Step 1–4 implementation roadmap.
+├── .env.example         # Configuration template (copy to .env).
+└── Runtime outputs (git-ignored): events.db, triage.jsonl, scenarios.jsonl, results.csv,
+                         overhead.json, overhead_runs.jsonl, overhead_report.md
 
 
 3. KERNEL-SPACE ARCHITECTURE (eBPF C PROBES)
