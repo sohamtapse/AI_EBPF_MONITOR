@@ -1,0 +1,90 @@
+@import "tailwindcss";
+
+/*
+ * Graphite dark ramp, one amber accent (the readout on an instrument rack),
+ * channel hues only for event types. Values follow unslop's tokens
+ * (unslop by Damir Sokolovsky, @heydamir, CC BY 4.0).
+ */
+@theme {
+  --color-sunk: #0f0f10;
+  --color-page: #141415;
+  --color-card: #19191b;
+  --color-raised: #232325;
+  --color-line: rgb(237 237 237 / 0.08);
+  --color-line-strong: rgb(237 237 237 / 0.14);
+
+  --color-ink: #ededed;
+  --color-ink-2: #a1a1a6;
+  --color-ink-3: #85858b;
+
+  --color-accent: #f0b44c;
+  --color-accent-ink: #1c1407;
+  --color-pos: #4cc38a;
+  --color-neg: #e5484d;
+  --color-neg-soft: rgb(229 72 77 / 0.12);
+
+  /* event channels: validated categorical slots (dark), fixed order */
+  --color-ch-exec: #338ced;
+  --color-ch-open: #e76624;
+  --color-ch-net: #00a888;
+  --color-ch-fork: #d28e05;
+  --color-ch-exit: #e24d8b;
+
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, monospace;
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body {
+  background: var(--color-page);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+::selection {
+  background: rgb(240 180 76 / 0.3);
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #2e2e31 transparent;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.enter {
+  animation: rise 360ms var(--ease-out) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .enter {
+    animation: none;
+  }
+}

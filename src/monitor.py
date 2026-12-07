@@ -11,7 +11,8 @@ import subprocess
 import threading
 import re
 import time
-from collections import Counter, defaultdict
+import json
+from collections import Counter, defaultdict, deque
 from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -21,6 +22,7 @@ import container_map   # cgroup_id → container_id resolution
 import event_store     # canonical dict + SQLite + rolling windows
 import llm_triage      # weighted scorer + fine-tuned LLM triage
 import perf_metrics    # Step 8: pipeline latency + overhead accounting
+import file_owner      # hand root-written files back to the sudo user
 # ─────────────────────────────────────────────────────────────────
 
 
@@ -147,6 +149,11 @@ def get_cmdline(pid: int) -> str:
 # '' means "we tried and found nothing"; None means "not tried yet"
 _IP_HOST: dict[str, str | None] = {}
 _IP_HOST_LOCK = threading.Lock()
+
+# DNS answers seen by the sniffer: domain → {"ips": set, "count": n, "first": t, "last": t}
+# (guarded by _IP_HOST_LOCK; capped so a noisy host can't grow it forever)
+_DNS_LOG: dict[str, dict] = {}
+_DNS_LOG_MAX = 500
 _RDNS_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="rdns")
 
 
@@ -321,11 +328,22 @@ def _dns_sniffer() -> None:
         except Exception:
             continue
 
+        now = time.time()
         with _IP_HOST_LOCK:
             for hostname, ip in pairs:
                 if hostname and ip:
                     # DNS sniffer wins over pending reverse-DNS results
                     _IP_HOST[ip] = hostname
+            for hostname in {h for h, _ in pairs if h}:
+                entry = _DNS_LOG.get(hostname)
+                if entry is None:
+                    if len(_DNS_LOG) >= _DNS_LOG_MAX:
+                        oldest = min(_DNS_LOG, key=lambda k: _DNS_LOG[k]["last"])
+                        del _DNS_LOG[oldest]
+                    entry = _DNS_LOG[hostname] = {"ips": set(), "count": 0, "first": now, "last": now}
+                entry["count"] += 1
+                entry["last"] = now
+                entry["ips"].update(ip for h, ip in pairs if h == hostname and ip)
 
 
 # ─────────────────────────────────────────
@@ -579,6 +597,7 @@ class NetTelemetry:
         # Lifetime stats (never reset)
         self._unique_flows: set = set()
         self._conn_freq: Counter = Counter()  # 5-tuple → # connects
+        self.total = {"pkts_in": 0, "pkts_out": 0, "bytes_in": 0, "bytes_out": 0}
 
     # ── internal ──────────────────────────────────────────────────
 
@@ -619,12 +638,19 @@ class NetTelemetry:
                 self.bytes_in  += pkt_len
 
             self.proto_pkts[proto] += 1
+            if direction == 0:
+                self.total["pkts_out"] += 1
+                self.total["bytes_out"] += pkt_len
+            else:
+                self.total["pkts_in"] += 1
+                self.total["bytes_in"] += pkt_len
 
             src_str = _ip_str(saddr)
             dst_str = _ip_str(daddr)
             self.src_ip_ctr[src_str]      += 1
             self.dst_ip_ctr[dst_str]      += 1
-            self.dst_port_ctr[dport]      += 1
+            # remote service port: dport going out, sport coming back in
+            self.dst_port_ctr[dport if direction == 0 else sport] += 1
 
             # Flow table
             if flow_key not in self._flows:
@@ -665,11 +691,24 @@ class NetTelemetry:
                 "unique_flows": len(self._unique_flows),
                 "tcp_flows":    sum(1 for fs in self._flows.values() if fs.proto == 6),
                 "udp_flows":    sum(1 for fs in self._flows.values() if fs.proto == 17),
-                "top_src_ips":  self.src_ip_ctr.most_common(self.TOP_N),
-                "top_dst_ips":  self.dst_ip_ctr.most_common(self.TOP_N),
-                "top_dst_ports":self.dst_port_ctr.most_common(self.TOP_N),
+                "top_src_ips":  self.src_ip_ctr.most_common(self.TOP_N * 2),
+                "top_dst_ips":  self.dst_ip_ctr.most_common(self.TOP_N * 2),
+                "top_dst_ports":self.dst_port_ctr.most_common(self.TOP_N * 2),
                 "top_conn":     self._conn_freq.most_common(self.TOP_N),
                 "window_s":     self.REPORT_INTERVAL_S,
+                "proto_pkts":   {PROTO_NAME.get(k, str(k)): v for k, v in self.proto_pkts.items()},
+                "total":        dict(self.total),
+                "flows": [
+                    {
+                        "src": _ip_str(k[0]), "dst": _ip_str(k[1]),
+                        "sport": k[2], "dport": k[3],
+                        "proto": PROTO_NAME.get(fs.proto, str(fs.proto)),
+                        "dir": "out" if fs.dir == 0 else "in",
+                        "packets": fs.packets, "bytes": fs.bytes,
+                        "idle_s": round((now - fs.last_ts) / 1e9, 1),
+                    }
+                    for k, fs in sorted(self._flows.items(), key=lambda kv: -kv[1].bytes)[:100]
+                ],
             }
             self._reset_window()
         return snap
@@ -689,6 +728,56 @@ def print_pkt_event(cpu, data, size):
     _net_telemetry.record(ev)
 
 
+NET_STATS_PATH = os.environ.get(
+    "NET_STATS",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "net_stats.json"),
+)
+_NET_HISTORY: deque = deque(maxlen=720)   # 1 h of 5 s windows
+
+
+def _write_net_stats(s: dict) -> None:
+    """Persist the latest telemetry window for the dashboard (atomic replace)."""
+    now = time.time()
+    _NET_HISTORY.append({
+        "t": round(now, 1),
+        "pkts_in": s["pkts_in"], "pkts_out": s["pkts_out"],
+        "bytes_in": s["bytes_in"], "bytes_out": s["bytes_out"],
+    })
+    with _IP_HOST_LOCK:
+        hosts = {ip: h for ip, h in _IP_HOST.items() if h}
+        dns = [
+            {"domain": d, "ips": sorted(e["ips"]), "count": e["count"],
+             "first": round(e["first"], 1), "last": round(e["last"], 1)}
+            for d, e in _DNS_LOG.items()
+        ]
+    out = {
+        "pid": os.getpid(),
+        "written": now,
+        "window_s": s["window_s"],
+        "window": {k: s[k] for k in ("pkts_in", "pkts_out", "bytes_in", "bytes_out")},
+        "total": s["total"],
+        "active_flows": s["active_flows"],
+        "unique_flows": s["unique_flows"],
+        "tcp_flows": s["tcp_flows"],
+        "udp_flows": s["udp_flows"],
+        "proto_pkts": s["proto_pkts"],
+        "top_dst_ips": [{"ip": ip, "host": hosts.get(ip, ""), "packets": n} for ip, n in s["top_dst_ips"]],
+        "top_src_ips": [{"ip": ip, "host": hosts.get(ip, ""), "packets": n} for ip, n in s["top_src_ips"]],
+        "top_dst_ports": [{"port": p, "service": PORT_LABELS.get(p, ""), "packets": n} for p, n in s["top_dst_ports"]],
+        "flows": [dict(f, src_host=hosts.get(f["src"], ""), dst_host=hosts.get(f["dst"], "")) for f in s["flows"]],
+        "dns": sorted(dns, key=lambda d: -d["last"]),
+        "history": list(_NET_HISTORY),
+    }
+    tmp = NET_STATS_PATH + ".tmp"
+    try:
+        with open(tmp, "w") as fh:
+            json.dump(out, fh)
+        file_owner.give_back(tmp)
+        os.replace(tmp, NET_STATS_PATH)
+    except OSError:
+        pass
+
+
 def _flow_stats_reporter(telemetry: NetTelemetry):
     """Background thread: every REPORT_INTERVAL_S seconds print a telemetry table."""
     interval = NetTelemetry.REPORT_INTERVAL_S
@@ -702,6 +791,7 @@ def _flow_stats_reporter(telemetry: NetTelemetry):
     while True:
         time.sleep(interval)
         s = telemetry.snapshot()
+        _write_net_stats(s)
 
         total_pkts  = s["pkts_in"] + s["pkts_out"]
         total_bytes = s["bytes_in"] + s["bytes_out"]
@@ -1093,7 +1183,9 @@ def print_net_event(cpu, data, size):
         dst_ip       = daddr_str,
         dst_port     = port,
         hostname     = hostname,
-        argv         = argv_display or cmdline or "",
+        # full command line (capped): the terminal shows argv_display, but the
+        # store keeps URLs and flags for the dashboard and LLM triage
+        argv         = (cmdline or argv_display or "")[:1024],
     )
     event["ts_kernel_ns"] = ev.ts_ns
     event_store.persist(event)

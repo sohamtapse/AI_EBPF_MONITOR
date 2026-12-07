@@ -248,6 +248,16 @@ def prog_names_from_snapshot() -> dict:
 #  run
 # ═════════════════════════════════════════════════════════════════════
 
+def give_back(path: str) -> None:
+    """When run via sudo, chown an output file back to the invoking user."""
+    uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
+    if os.geteuid() == 0 and uid and gid and os.path.exists(path):
+        try:
+            os.chown(path, int(uid), int(gid))
+        except OSError:
+            pass
+
+
 def cmd_run(a) -> None:
     is_root = os.geteuid() == 0
     mon_pid = find_monitor_pid()
@@ -341,6 +351,7 @@ def cmd_run(a) -> None:
 
     with open(RUNS_PATH, "a") as fh:
         fh.write(json.dumps(record) + "\n")
+    give_back(RUNS_PATH)
 
     for k, v in results.items():
         print(f"    {k:<13} {v['ops_per_s_median']:>12,.1f} ops/s")
@@ -492,6 +503,7 @@ def cmd_report(a) -> None:
     print(text)
     with open(a.out, "w") as fh:
         fh.write(text + "\n")
+    give_back(a.out)
     print(f"\n[+] written to {a.out}")
 
 

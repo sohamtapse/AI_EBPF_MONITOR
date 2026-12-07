@@ -44,6 +44,11 @@ import os
 import sqlite3
 import threading
 import time
+
+try:
+    import file_owner
+except ImportError:
+    from . import file_owner
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -87,6 +92,7 @@ def _get_conn() -> sqlite3.Connection:
         if not _db_initialized:
             _create_schema(_local.conn)
             _db_initialized = True
+            file_owner.give_back(DB_PATH, DB_PATH + "-wal", DB_PATH + "-shm")
 
     return _local.conn
 

@@ -10,23 +10,40 @@
 #
 # Usage:
 #   Terminal 1:  sudo python3 src/monitor.py          (monitor running as root)
-#   Terminal 2:  bash tests/attack_scenarios/run_scenarios.sh
+#   Terminal 2:  bash tests/attack_scenarios/run_scenarios.sh            # all scenarios
+#                bash tests/attack_scenarios/run_scenarios.sh exec_from_tmp benign_curl_https
+#                bash tests/attack_scenarios/run_scenarios.sh --list   # names and labels
 #   Then:        python3 tests/evaluate.py --triage triage.jsonl --scenarios scenarios.jsonl
 #
 # Don't type other commands in other terminals while it runs: evaluate.py matches
 # triage records to scenarios by time window, so background activity adds noise.
 
 set -u
+if [ "${1:-}" = "--list" ]; then
+  grep -E '^run [a-z_]+ +(malicious|variant|benign) ' "$0" | awk '{print $2, $3}'
+  exit 0
+fi
+
 SANDBOX="${SANDBOX:-$HOME/atk_sandbox}"
 OUT="${OUT:-scenarios.jsonl}"
 SETTLE="${SETTLE:-12}"     # seconds to wait after each scenario for async LLM triage
 mkdir -p "$SANDBOX"
-: > "$OUT"
+ONLY=("$@")   # optional scenario names to run; empty = all
+# A full run starts a fresh results file; a partial run appends, and readers
+# use the latest window per scenario name.
+[ ${#ONLY[@]} -eq 0 ] && : > "$OUT"
 
 now() { date +%s.%N; }
 
+wanted() {  # wanted <name>  -> true if no filter given or name is in it
+  [ ${#ONLY[@]} -eq 0 ] && return 0
+  local n; for n in "${ONLY[@]}"; do [ "$n" = "$1" ] && return 0; done
+  return 1
+}
+
 run() {  # run <name> <label: malicious|variant|benign> <function>
   local name="$1" label="$2" fn="$3" s e
+  wanted "$name" || return 0
   echo ">>> [$label] $name"
   s=$(now)
   "$fn"

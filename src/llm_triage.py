@@ -51,9 +51,10 @@ from typing import Optional
 
 try:
     import event_store
+    import file_owner
     import perf_metrics
 except ImportError:
-    from . import event_store, perf_metrics
+    from . import event_store, file_owner, perf_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -623,8 +624,11 @@ _log_lock = threading.Lock()
 
 def _write_log(entry: dict) -> None:
     with _log_lock:
+        new = not os.path.exists(TRIAGE_LOG)
         with open(TRIAGE_LOG, "a") as fh:
             fh.write(json.dumps(entry, default=str) + "\n")
+        if new:
+            file_owner.give_back(TRIAGE_LOG)
 
 
 # ── rate limiter (per-PID) ────────────────────────────────────────────────────

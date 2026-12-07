@@ -34,6 +34,11 @@ import threading
 import time
 from collections import deque
 
+try:
+    import file_owner
+except ImportError:
+    from . import file_owner
+
 SNAPSHOT_PATH = os.environ.get(
     "OVERHEAD_SNAPSHOT",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "overhead.json"),
@@ -218,6 +223,7 @@ def write_snapshot(path: str = SNAPSHOT_PATH) -> None:
     try:
         with open(tmp, "w") as fh:
             json.dump(snap, fh, indent=2)
+        file_owner.give_back(tmp)
         os.replace(tmp, path)
     except OSError:
         pass

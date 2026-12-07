@@ -22,5 +22,10 @@ results.csv
 # Overhead measurement outputs (Step 8)
 overhead.json
 overhead.json.tmp
+net_stats.json
+net_stats.json.tmp
 overhead_runs.jsonl
 overhead_report.md
+
+# Dashboard: monitor and job logs
+/logs/
